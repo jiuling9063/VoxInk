@@ -44,11 +44,7 @@ struct ModelCatalogButton: View {
                     presented = false
                 }.onExitCommand { presented = false }
             }
-            .onChange(of: connection.id) { presented = false }
-            .onChange(of: connection.baseURL) { presented = false }
-            .onChange(of: connection.polishingProtocol) { presented = false }
-            .onChange(of: connection.purpose) { presented = false }
-            .onChange(of: connection.timeoutSeconds) { presented = false }
+            .onChange(of: connection) { presented = false }
             .onChange(of: apiKey) { presented = false }
             .onChange(of: canLoad) { presented = false }
             .onChange(of: sourceID) { presented = false }

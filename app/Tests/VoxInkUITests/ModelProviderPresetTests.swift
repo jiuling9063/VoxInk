@@ -3,6 +3,36 @@ import Testing
 @testable import VoxInkUI
 
 struct ModelProviderPresetTests {
+    @Test func legacyFileUploadsNeverChangeProtocolBasedOnHostname() throws {
+        var old = ModelConnection()
+        old.purpose = .transcription
+        old.baseURL = ModelProviderPreset.volcengine.baseURL
+        let json = try JSONEncoder().encode(old)
+        #expect(!String(decoding: json, as: UTF8.self).contains("transcriptionProtocol"))
+        let decoded = try JSONDecoder().decode(ModelConnection.self, from: json)
+        #expect(decoded.audioProtocol == .multipart)
+        #expect(try decoded.endpointURL().path == "/api/v3/audio/transcriptions")
+        #expect(ModelProviderPreset.matching(decoded) == .custom)
+    }
+
+    @Test func customProtocolChangesPreserveBaseAndGuardSavedKey() throws {
+        var config = ModelConnection()
+        config.purpose = .transcription
+        config.baseURL = "https://models.example/tenant/v1/audio/transcriptions"
+        var draft = ModelConnectionDraft(connection: config, isExisting: true)
+        draft.selectTranscriptionProtocol(.responses)
+        #expect(draft.endpointChanged)
+        #expect(try draft.connection.endpointURL().absoluteString == "https://models.example/tenant/v1/responses")
+        #expect(try ModelCatalog.url(for: draft.connection).path == "/tenant/v1/models")
+        draft.selectTranscriptionProtocol(.chat)
+        #expect(try draft.connection.endpointURL().path == "/tenant/v1/chat/completions")
+        draft.selectPurpose(.polishing)
+        #expect(draft.connection.transcriptionProtocol == nil)
+        draft.selectPolishingProtocol(.volcengine)
+        #expect(try draft.connection.endpointURL().path == "/tenant/v1/responses")
+        #expect(ModelProviderPreset.matching(draft.connection) == .custom)
+    }
+
     @Test func providerOptionsAreReadyBeforeSetupAndReuseSavedAccountsByPurpose() {
         var settings = ModelServiceSettings()
         #expect(settings.providerOptions(for: .polishing).map(\.provider) == ModelProviderPreset.available(for: .polishing))
@@ -23,7 +53,7 @@ struct ModelProviderPresetTests {
         #expect(polish.filter { $0.provider == .custom }.map(\.connection) == [custom, nil])
         #expect(speech.filter { $0.provider == .siliconFlow }.map(\.title) == ["Work", "Personal"])
         #expect(speech.filter { $0.provider == .siliconFlow }.map(\.connection) == [first, second])
-        #expect(!speech.contains { $0.provider == .volcengine })
+        #expect(speech.filter { $0.provider == .volcengine }.map(\.connection) == [nil])
         #expect(ark.model == "doubao-seed-2-1-lite-260915")
     }
 
@@ -60,8 +90,22 @@ struct ModelProviderPresetTests {
     }
 
     @Test func audioCatalogOnlyIncludesCompatibleProviders() {
-        #expect(ModelProviderPreset.available(for: .transcription) == [.siliconFlow, .openAI, .groq, .custom])
+        #expect(ModelProviderPreset.available(for: .transcription) ==
+                [.siliconFlow, .openAI, .dashScope, .volcengine, .gemini, .groq, .openRouter, .custom])
         #expect(ModelProviderPreset.available(for: .polishing).count == 11)
+    }
+
+    @Test func audioProvidersUseTheirOwnWireFormatsAndCatalogRoots() throws {
+        for (provider, path) in [(ModelProviderPreset.volcengine, "responses"), (.openRouter, "responses"),
+                                 (.gemini, "chat/completions"), (.dashScope, "chat/completions")] {
+            let config = provider.makeConnection(for: .transcription)
+            #expect(try config.endpointURL().absoluteString == provider.baseURL + "/" + path)
+            #expect(ModelProviderPreset.matching(config) == provider)
+            #expect(try ModelCatalog.url(for: config).path.hasSuffix("/models"))
+            #expect(try JSONDecoder().decode(ModelConnection.self, from: JSONEncoder().encode(config)) == config)
+        }
+        let router = ModelProviderPreset.openRouter.makeConnection(for: .transcription)
+        #expect(try ModelCatalog.url(for: router).query == "input_modalities=audio&output_modalities=text")
     }
 
     @Test(arguments: ModelProviderPreset.allCases.filter { $0 != .custom })

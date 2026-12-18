@@ -1,4 +1,4 @@
-# API 连接（0.1.27）
+# API 连接
 
 本页介绍「识别与润色」设置。旧版用户升级后会保留已有服务与密钥。
 
@@ -16,22 +16,41 @@
 
 选择 API 转写后不要求下载本地识别模型。切换回「本地模型」时会重新准备本地模型。修改、删除或切换连接只能在当前任务结束后进行；删除正在选择的连接前，先切换服务。
 
+## 用同一个方舟账号转写和润色
+
+1. 在「语音识别」里选择「火山方舟」。预设为 [豆包 Seed 2.2 Turbo](https://docs.volcengine.com/docs/ark/coze-seed-2-2-turbo?lang=zh)，模型 ID 是 `doubao-seed-2-2-turbo-261215`。也可填写支持音频输入和文字输出的推理接入点 ID。
+2. 同一份语落配置里已有方舟润色连接时，可以勾选「复用已保存的密钥」。新连接保存一份独立的钥匙串记录。以后更换密钥时，两条连接都需要更新。切换地址后不能把旧密钥带到其他主机。
+3. 用一段不含隐私的短音频点「选音频测试」，核对结果后点「保存并使用」。原润色模型和方式保持不变。方舟需要为对应项目开通音频模型，当前使用[方舟音频理解](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)，不使用豆包语音控制台的流式识别密钥。
+
+## 接入其他平台
+
+选「自定义接口」，填写基础地址或完整接口地址，按下表选择 API，再选择或输入模型 ID。服务商没有模型列表时仍可手动填写。自定义连接的识别与润色需分别配置。旧版转写连接继续按文件上传，新增预设不会自动改变它的请求格式。
+
+| 语音识别菜单 | 适用平台示例 | 接口及音频字段 |
+| --- | --- | --- |
+| Audio Transcriptions | 硅基流动、OpenAI、Groq | `audio/transcriptions`，multipart 文件 |
+| Responses API · audio_url | [火山方舟](https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh)、[OpenRouter](https://openrouter.ai/docs/guides/overview/multimodal/audio) | `responses`，在 `input_audio.audio_url` 传 WAV Data URI，`store: false` |
+| Chat Completions · input_audio | [Google Gemini](https://ai.google.dev/gemini-api/docs/openai#audio-understanding) 等兼容接口 | `chat/completions`，`input_audio.data` 传原始 Base64，`format` 为 `wav` |
+| Qwen-ASR · Data URI | [百炼千问 ASR](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference) | `chat/completions`，`input_audio.data` 传 WAV Data URI，不附加转写指令 |
+
+音频随单次请求发送，不需要自己搭建文件服务。多模态模型收到的是逐字转写要求，润色仍由独立的润色设置控制。没有有效语音、结果为空或出现截断时不会自动写入。模型有可能误听、回答录音中的问题或改写原文，请先用工作台核对。API 计费与服务端数据保留规则取决于服务商。
+
 ## 服务商预设
 
-预设按用途筛选，保留自定义接口。以下地址于 2026-10-20 按官方文档核对；这是接口配置预设，不代表所有账户、模型均已实测可用。需要使用各服务商自己的密钥和已开通的模型，地区或专属套餐地址可自行修改。
+预设按用途筛选，保留自定义接口。新增音频格式于 2026-12-18 按官方文档和本机模拟服务核对，尚未实测所有线上账号与模型。需要使用各服务商自己的密钥和已开通的模型，地区或专属套餐地址可自行修改。
 
 | 服务商 / 官方文档 | 基础接口地址 | 可选用途 |
 | --- | --- | --- |
 | [硅基流动](https://docs.siliconflow.cn/docs/api/chat-completions-post) | `https://api.siliconflow.cn/v1` | 润色、文件转写 |
 | [OpenAI](https://developers.openai.com/api/docs) | `https://api.openai.com/v1` | 润色、文件转写 |
 | [DeepSeek](https://api-docs.deepseek.com) | `https://api.deepseek.com` | 润色 |
-| [阿里云百炼](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 润色 |
-| [火山方舟](https://docs.volcengine.com/docs/ark/quick-start?lang=zh) | `https://ark.cn-beijing.volces.com/api/v3` | 润色 |
+| [阿里云百炼](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope) | `https://dashscope.aliyuncs.com/compatible-mode/v1` | 润色、Qwen-ASR |
+| [火山方舟](https://docs.volcengine.com/docs/ark/quick-start?lang=zh) | `https://ark.cn-beijing.volces.com/api/v3` | 润色、Responses 音频 |
 | [智谱](https://docs.bigmodel.cn/cn/guide/develop/openai/introduction) | `https://open.bigmodel.cn/api/paas/v4` | 润色 |
 | [Kimi](https://platform.kimi.com/docs/get-api-key) | `https://api.moonshot.cn/v1` | 润色 |
-| [Google Gemini](https://ai.google.dev/gemini-api/docs/openai) | `https://generativelanguage.googleapis.com/v1beta/openai` | 润色 |
+| [Google Gemini](https://ai.google.dev/gemini-api/docs/openai) | `https://generativelanguage.googleapis.com/v1beta/openai` | 润色、Chat 音频 |
 | [Groq](https://console.groq.com/docs/speech-to-text) | `https://api.groq.com/openai/v1` | 润色、文件转写 |
-| [OpenRouter](https://openrouter.ai/docs/quickstart) | `https://openrouter.ai/api/v1` | 润色 |
+| [OpenRouter](https://openrouter.ai/docs/quickstart) | `https://openrouter.ai/api/v1` | 润色、Responses 音频 |
 
 选择尚未配置的服务商会打开设置表单，取消不会改变当前服务；保存后才选用。选择已配置服务会直接切换，但不会自动发请求。已有连接保留原地址、模型、参数和钥匙串记录。密钥复用仅允许同一家内置服务商的准确接口，修改为其他地址后需单独填写密钥。
 
@@ -43,7 +62,7 @@
 
 在设置页或连接编辑窗口点击当前模型名，即可查看该平台的模型目录。点击后，按当前连接地址和密钥请求模型列表；无需认证的本机服务可以不填密钥。获取列表不发送音频或待润色文字。
 
-- 通用接口请求同一地址前缀下的 `models`。硅基流动使用 `sub_type=speech-to-text/chat`，百炼使用原生模型目录的 `ASR/TG` 分类，OpenRouter 润色使用文本输入/输出筛选；支持分页的目录会继续获取后续页。
+- 通用接口请求同一地址前缀下的 `models`。硅基流动使用 `sub_type=speech-to-text/chat`，百炼使用原生模型目录的 `ASR/TG` 分类，OpenRouter 按用途筛选音频或文本输入，并要求文本输出；支持分页的目录会继续获取后续页。
 - 优先按官方能力、输入/输出类型区分转写和润色，过滤明确不相关的语音合成、向量、重排、图像和视频生成模型。未提供类型时，仅对明确的专用模型名称作辅助排除；无法确认用途的 ID 保留在“用途未标注”中，可搜索、展开和选择，不以预设模型白名单限制自定义部署。
 - 获取列表本身不更换模型。设置页明确选择后保存；编辑窗口明确选择后更新草稿，点击“保存并使用”才保存。
 - 失败、取消或关闭列表保留当前配置，可随时手动输入 ID。切换模型时，仅清除与旧模型绑定的默认参数；用户自行设置的参数保留。
@@ -62,12 +81,12 @@
 
 | 用途 | 协议和要求 |
 | --- | --- |
-| 火山方舟润色 | 新连接默认向 `responses` 发送模型 ID 和输入消息，从助手消息的 `output_text` 读取正文。单次请求默认设置 `store: false`。 |
+| Responses 润色 | 火山方舟默认使用，自定义接口可手选。向 `responses` 发送模型 ID 和输入消息，从助手消息的 `output_text` 读取正文。单次请求默认设置 `store: false`。 |
 | 润色 | OpenAI Chat Completions：向 `chat/completions` 发送 JSON `model`、`messages`、`stream: false`；读取 `choices[0].message.content`，接受 `stop` 和 `length`，后者会提示结果可能被截断 |
 | 文件转写 | OpenAI Audio Transcriptions：向 `audio/transcriptions` 发送 multipart 的 `file`、`model`、`response_format: json`；读取 JSON `text` |
 | 认证 | 可选 `Authorization: Bearer <API Key>`；无需认证的本机服务可不填 |
 
-兼容文本协议不代表兼容音频协议。专用签名、专有语音 JSON 格式和实时 WebSocket 协议需要另加适配器，本版尚不支持。音频沿用现有上限：单次最长 60 秒，上传前统一为单声道 16 kHz WAV，并检测有效语音。自动语言不发送 `language`；粤语在通用 ISO-639-1 参数中使用 `zh`，具体方言能力取决于服务商。
+兼容文本协议不代表兼容音频协议。上表以外的专用签名、专有 JSON 或实时 WebSocket 接口仍需要适配。音频沿用现有上限：单次最长 60 秒，上传前统一为单声道 16 kHz WAV，并检测有效语音。自动检测时不指定语种。粤语在文件转写中使用 `zh`，百炼 Qwen-ASR 使用 `asr_options.language=yue`，多模态接口使用语言提示。
 
 公网服务须使用 HTTPS。本机回环地址、`.local` 主机和 10/8、172.16/12、192.168/16、169.254/16 网段可使用 HTTP，仅在可信局域网内选用。接口重定向不会被自动跟随，请填写最终地址。
 

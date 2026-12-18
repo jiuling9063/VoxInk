@@ -93,6 +93,100 @@ private func signalFixture() throws -> URL {
 
 struct CloudModelTests {
     @Test(arguments: [
+        #"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}]}"#,
+        #"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","text":"refused"}]}]}"#,
+        #"{"status":"completed","output":[{"type":"message","role":"assistant","status":"incomplete","content":[{"type":"output_text","text":"partial"}]}]}"#,
+        #"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"  "}]}]}"#
+    ])
+    func rejectsUnusableAudioResponsesWithoutRetry(json: String) async throws {
+        let audio = try signalFixture()
+        defer { try? FileManager.default.removeItem(at: audio) }
+        let transport = MockModelTransport(responseJSON: json)
+        let config = ModelProviderPreset.volcengine.makeConnection(for: .transcription)
+        let client = CloudModelClient(connection: config, apiKey: nil, transport: transport)
+        await #expect(throws: CloudServiceError.self) { try await client.transcribe(url: audio, language: .automatic) }
+        #expect(await transport.requests.count == 1)
+    }
+
+    @MainActor @Test func arkBothPurposesReuseOnlyOfficialKeyAndRestoreIndependently() throws {
+        let suite = "VoxInk.ArkAudio." + UUID().uuidString
+        let preferences = try #require(UserDefaults(suiteName: suite))
+        defer { preferences.removePersistentDomain(forName: suite) }
+        let keys = MemoryModelCredentials()
+        let store = AppStore(preferences: preferences, modelCredentials: keys)
+        var polish = ModelProviderPreset.volcengine.makeConnection(for: .polishing)
+        polish.model = "existing-polish-model"
+        try store.saveAndSelectModelConnection(polish, apiKey: "fixture")
+        var speech = ModelProviderPreset.volcengine.makeConnection(for: .transcription)
+        #expect(store.modelServices.credentialSource(for: speech)?.id == polish.id)
+        try store.saveAndSelectModelConnection(speech, apiKey: nil, reuseKeyFrom: polish.id)
+        #expect(try keys.read(speech.id) == "fixture")
+        let saved = AppStore(preferences: preferences, modelCredentials: keys).modelServices
+        #expect(try saved.connection(for: .transcription) == speech)
+        #expect(try saved.connection(for: .polishing) == polish)
+        speech.baseURL += "/another-tenant"
+        #expect(saved.credentialSource(for: speech) == nil)
+        #expect(throws: CloudServiceError.invalidConfiguration) {
+            try store.saveAndSelectModelConnection(speech, apiKey: nil, reuseKeyFrom: polish.id)
+        }
+    }
+
+    @Test func arkTranscribesInlineAudioWithNoFileRegistrationOrPartialOutput() async throws {
+        let url = try signalFixture()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let config = ModelProviderPreset.volcengine.makeConnection(for: .transcription)
+        let reply = #"{"status":"completed","output":[{"type":"reasoning"},{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"skip"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"  明天开会。 " }]}]}"#
+        let transport = MockModelTransport(responseJSON: reply)
+        let client = CloudModelClient(connection: config, apiKey: "fixture", transport: transport)
+        #expect(try await client.transcribe(url: url, language: .cantonese) == "明天开会。")
+        let requests = await transport.requests
+        #expect(requests.count == 1)
+        let request = try #require(requests.first)
+        #expect(request.url?.absoluteString == "https://ark.cn-beijing.volces.com/api/v3/responses")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(body["model"] as? String == "doubao-seed-2-2-turbo-261215")
+        #expect(body["store"] as? Bool == false)
+        #expect(body["stream"] as? Bool == false)
+        #expect((body["reasoning"] as? [String: String])?["effort"] == "none")
+        let messages = try #require(body["input"] as? [[String: Any]])
+        let parts = try #require(messages.last?["content"] as? [[String: String]])
+        let audio = try #require(parts.first { $0["type"] == "input_audio" })
+        let expected = try Data(contentsOf: url).base64EncodedString()
+        #expect(audio["audio_url"] == "data:audio/wav;base64," + expected)
+        #expect(parts.contains { $0["type"] == "input_text" && $0["text"]?.contains("yue") == true })
+    }
+
+    @Test(arguments: [ModelProviderPreset.gemini, .dashScope])
+    func chatAndASRAudioFormatsStayDistinct(provider: ModelProviderPreset) async throws {
+        let url = try signalFixture()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var config = provider.makeConnection(for: .transcription)
+        config.model = "fixture"
+        let transport = MockModelTransport()
+        let client = CloudModelClient(connection: config, apiKey: nil, transport: transport)
+        #expect(try await client.transcribe(url: url, language: .mandarin) == "明天开会。")
+        let request = try #require(await transport.requests.first)
+        #expect(request.url?.absoluteString == provider.baseURL + "/chat/completions")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let parts = try #require(messages.last?["content"] as? [[String: Any]])
+        let audio = try #require(parts.first { $0["type"] as? String == "input_audio" }?["input_audio"] as? [String: String])
+        let expected = try Data(contentsOf: url).base64EncodedString()
+        if provider == .dashScope {
+            #expect(parts.count == 1)
+            #expect(audio == ["data": "data:audio/wav;base64," + expected])
+            #expect((body["asr_options"] as? [String: String])?["language"] == "zh")
+        } else {
+            #expect(audio == ["format": "wav", "data": expected])
+            #expect(parts.contains { $0["type"] as? String == "text" })
+            #expect(body["asr_options"] == nil)
+        }
+    }
+
+    @Test(arguments: [
         #"{"API_KEY":"fixture"}"#, #"{"Authorization":"fixture"}"#,
         #"{"options":{"apiKey":"fixture"}}"#, #"{"headers":{"X-API-Key":"fixture"}}"#,
         #"{"options":[null,[{"authorization":"fixture"}]]}"#, #"{"options":[{"api_key":"fixture"}]}"#,
@@ -814,6 +908,36 @@ struct CloudModelClientTests {
 }
 
 struct CloudModelWireTests {
+    @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"] != nil))
+    func realURLSessionRunsCustomAudioThroughResponsesPolishing() async throws {
+        let base = try #require(ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"])
+        try #require(URL(string: base)?.host == "127.0.0.1")
+        let audio = try signalFixture()
+        defer { try? FileManager.default.removeItem(at: audio) }
+        let store = AppStore(service: LocalFixtureTranscriber(), preferences: nil,
+                             modelCredentials: MemoryModelCredentials(), modelTransport: ModelURLSessionTransport(),
+                             cloudSpeechDetector: { _ in true }, audioCleaner: { _ in })
+        var polish = connection()
+        polish.baseURL = base
+        polish.polishingProtocol = .volcengine
+        try store.saveAndSelectModelConnection(polish, apiKey: "wire-fixture")
+        store.setSpeechLanguage(.cantonese)
+        for format in [TranscriptionProtocol.responses, .chat, .qwenASR] {
+            var speech = connection(.transcription)
+            speech.baseURL = base
+            speech.transcriptionProtocol = format
+            try store.saveAndSelectModelConnection(speech, apiKey: "wire-fixture")
+            await store.transcribePrepared(audio)
+            #expect(store.rawTranscript == "明天开会")
+            #expect(store.transcript == "明天开会。")
+            #expect(store.modelServices.polishingID == polish.id)
+            speech.baseURL = base + "/redirect"
+            let client = CloudModelClient(connection: speech, apiKey: "wire-fixture", transport: ModelURLSessionTransport())
+            await #expect(throws: CloudServiceError.http(307)) { try await client.transcribe(url: audio, language: .english) }
+        }
+        await store.shutdown()
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"] != nil))
     func realURLSessionPostsJSONMultipartAndRefusesRedirects() async throws {
         let base = try #require(ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"])

@@ -29,8 +29,9 @@ enum ModelCatalog {
         switch ModelProviderPreset.matching(connection) {
         case .siliconFlow:
             components.queryItems = [.init(name: "sub_type", value: connection.purpose == .transcription ? "speech-to-text" : "chat")]
-        case .openRouter where connection.purpose == .polishing:
-            components.queryItems = [.init(name: "input_modalities", value: "text"), .init(name: "output_modalities", value: "text")]
+        case .openRouter:
+            let input = connection.purpose == .transcription ? "audio" : "text"
+            components.queryItems = [.init(name: "input_modalities", value: input), .init(name: "output_modalities", value: "text")]
         default: break
         }
         let host = base.host?.lowercased() ?? ""
@@ -59,7 +60,7 @@ enum ModelCatalog {
     }
 
     static func suitability(_ item: [String: Any], id: String, purpose: ModelServicePurpose,
-                            serverFiltered: Bool) -> Suitability {
+                            serverFiltered: Bool, audioProtocol: TranscriptionProtocol) -> Suitability {
         if item["active"] as? Bool == false { return .unrelated }
         let nonTextDomains: Set<String> = ["3dgeneration", "imagegeneration", "videogeneration", "embedding"]
         if let domain = item["domain"] as? String, nonTextDomains.contains(domain.lowercased()) { return .unrelated }
@@ -80,6 +81,13 @@ enum ModelCatalog {
         if let outputs, !outputs.isEmpty, !outputs.contains("text") { return .unrelated }
         let requiredInput = purpose == .polishing ? "text" : "audio"
         if let inputs, !inputs.isEmpty, !inputs.contains(requiredInput) { return .unrelated }
+        let multimodal = purpose == .transcription && (audioProtocol == .responses || audioProtocol == .chat)
+        if multimodal {
+            if inputs?.contains("audio") == true, outputs?.contains("text") == true { return .suitable }
+            if !capabilities.isDisjoint(with: other.union(speech)) { return .unrelated }
+            // A chat label without modalities doesn't establish audio support.
+            if !capabilities.isDisjoint(with: chat) { return .unknown }
+        }
         if !capabilities.isDisjoint(with: requested) { return .suitable }
         if !capabilities.isDisjoint(with: speech.union(chat).union(other)) { return .unrelated }
         if purpose == .polishing, let inputs, let outputs {
@@ -94,7 +102,7 @@ enum ModelCatalog {
         if name.range(of: irrelevant, options: .regularExpression) != nil { return .unrelated }
         let transcription = #"(^|[/_-])(whisper|asr|transcribe|sensevoice)([/_.-]|$)|sensevoicesmall"#
         if name.range(of: transcription, options: .regularExpression) != nil {
-            return purpose == .transcription ? .suitable : .unrelated
+            return purpose == .transcription && !multimodal ? .suitable : .unrelated
         }
         return .unknown
     }
@@ -108,7 +116,8 @@ enum ModelCatalog {
         let ids: Set<String>
     }
 
-    static func decode(_ data: Data, purpose: ModelServicePurpose, serverFiltered: Bool) throws -> Page {
+    static func decode(_ data: Data, purpose: ModelServicePurpose, serverFiltered: Bool,
+                       audioProtocol: TranscriptionProtocol = .multipart) throws -> Page {
         guard let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CloudServiceError.invalidResponse
         }
@@ -125,7 +134,7 @@ enum ModelCatalog {
             guard let id = item["id"] as? String ?? item["model"] as? String else { throw CloudServiceError.invalidResponse }
             guard validID(id) else { continue }
             ids.insert(id)
-            switch suitability(item, id: id, purpose: purpose, serverFiltered: serverFiltered) {
+            switch suitability(item, id: id, purpose: purpose, serverFiltered: serverFiltered, audioProtocol: audioProtocol) {
             case .suitable: known.insert(id)
             case .unknown: unknown.insert(id)
             case .unrelated: break
@@ -170,7 +179,8 @@ extension CloudModelClient {
             let data: Data
             do { data = try await send(request) }
             catch CloudServiceError.http(let status) where [404, 405, 501].contains(status) { throw ModelCatalogError.unsupported }
-            let page = try ModelCatalog.decode(data, purpose: connection.purpose, serverFiltered: serverFiltered)
+            let page = try ModelCatalog.decode(data, purpose: connection.purpose, serverFiltered: serverFiltered,
+                                               audioProtocol: connection.audioProtocol)
             if pageNumber > 1, page.total != nil, page.ids.isSubset(of: seenIDs) { throw ModelCatalogError.incomplete }
             seenIDs.formUnion(page.ids)
             known.formUnion(page.result.models); unknown.formUnion(page.result.unclassified)

@@ -271,6 +271,8 @@
   "文字处理": "Text processing",
   "文字没有写入怎么办？": "What if text was not inserted?",
   "豆包 Seed 2.1 Lite": "Doubao Seed 2.1 Lite",
+  "豆包 Seed 2.2 Turbo": "Doubao Seed 2.2 Turbo",
+  "请选择支持音频输入和文字输出的模型。": "Choose a model that accepts audio and returns text.",
   "启用润色": "Enable polishing",
   "文字润色": "Text polishing",
   "文字自动写入，核对姓名与数字。": "Text appears automatically. Check names and numbers.",

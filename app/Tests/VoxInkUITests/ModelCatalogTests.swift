@@ -33,6 +33,22 @@ private actor CatalogTransport: ModelHTTPTransport {
 }
 
 struct ModelCatalogTests {
+    @Test(arguments: [ModelProviderPreset.volcengine, .openRouter, .gemini])
+    func multimodalCatalogChecksAudioInputAndTextOutput(provider: ModelProviderPreset) async throws {
+        let body = """
+        {"data":[
+          {"id":"audio-chat","capabilities":["chat"],"modalities":{"input_modalities":["text","audio"],"output_modalities":["text"]}},
+          {"id":"audio-only","architecture":{"input_modalities":["audio"],"output_modalities":["audio"]}},
+          {"id":"no-audio","input_modalities":["text"],"output_modalities":["text"]},
+          {"id":"whisper-1"},{"id":"ep-custom"}]}
+        """
+        let config = provider.makeConnection(for: .transcription)
+        let client = CloudModelClient(connection: config, apiKey: nil, transport: CatalogTransport(body: body))
+        let result = try await client.fetchModels()
+        #expect(result.models == ["audio-chat"])
+        #expect(result.unclassified == ["ep-custom"])
+    }
+
     @Test(arguments: ModelProviderPreset.allCases)
     func everyProviderCanFetchUsingItsConfiguredAddress(provider: ModelProviderPreset) async throws {
         var connection = provider.makeConnection(for: .polishing)
@@ -307,14 +323,14 @@ struct ModelCatalogTests {
         legacy.baseURL += "/chat/completions"
         try store.saveModelConnection(legacy, apiKey: "fixture")
         var draft = ModelConnectionDraft(connection: legacy, isExisting: true)
-        draft.selectArkProtocol(.volcengine)
+        draft.selectPolishingProtocol(.volcengine)
         #expect(!draft.endpointChanged)
         #expect(try draft.connection.endpointURL().path == "/api/v3/responses")
         _ = try await store.fetchModels(for: draft.connection)
         try store.saveModelConnection(draft.connection, apiKey: nil)
         #expect(keys.writes == 1)
         #expect(await transport.requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
-        draft.selectArkProtocol(.openai)
+        draft.selectPolishingProtocol(.openai)
         #expect(try draft.connection.endpointURL().path == "/api/v3/chat/completions")
         draft.connection.baseURL += "/other"
         #expect(draft.endpointChanged)

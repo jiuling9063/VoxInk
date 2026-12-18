@@ -41,15 +41,25 @@ struct ModelConnectionEditor: View {
                 VStack(alignment: .leading, spacing: 18) {
                     keySection
                     if draft.provider == .custom { addressField }
-                    modelField
-                    if ModelProviderPreset.matching(draft.connection) == .volcengine {
+                    if draft.connection.purpose == .transcription, draft.provider == .custom {
+                        Picker("API", selection: Binding(get: { draft.connection.audioProtocol },
+                                                         set: { draft.selectTranscriptionProtocol($0) })) {
+                            ForEach(TranscriptionProtocol.allCases, id: \.self) { value in
+                                Text(verbatim: value.title).tag(value)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .accessibilityIdentifier("connectionTranscriptionProtocol")
+                    } else if draft.connection.purpose == .polishing,
+                              draft.provider == .custom || draft.provider == .volcengine {
                         Picker("API", selection: Binding(get: { draft.connection.polishingProtocol ?? .openai },
-                                                         set: { draft.selectArkProtocol($0) })) {
+                                                         set: { draft.selectPolishingProtocol($0) })) {
                             Text(verbatim: "Responses API").tag(PolishingProtocol.volcengine)
                             Text(verbatim: "Chat Completions").tag(PolishingProtocol.openai)
                         }
                         .pickerStyle(.menu)
                     }
+                    modelField
                     if (try? draft.connection.endpointURL())?.scheme == "http" {
                         Label(L("未加密连接，仅在可信的局域网中使用。"), systemImage: "exclamationmark.triangle")
                             .font(.callout).foregroundStyle(VoxInkTheme(scheme: scheme).caution)
@@ -154,6 +164,11 @@ struct ModelConnectionEditor: View {
             }
             if draft.provider == .volcengine {
                 Text(L("火山方舟可填写模型 ID 或已创建的推理接入点 ID。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if draft.connection.purpose == .transcription,
+               [.chat, .responses].contains(draft.connection.audioProtocol) {
+                Text(L("请选择支持音频输入和文字输出的模型。"))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }

@@ -6,7 +6,27 @@ public enum ModelServicePurpose: String, Codable, CaseIterable, Sendable {
     case transcription, polishing
 
     var title: String { self == .transcription ? L("语音识别") : L("文字润色") }
-    var endpoint: String { self == .transcription ? "audio/transcriptions" : "chat/completions" }
+}
+
+public enum TranscriptionProtocol: String, Codable, CaseIterable, Sendable {
+    case multipart, responses, chat, qwenASR
+
+    var endpoint: String {
+        switch self {
+        case .multipart: "audio/transcriptions"
+        case .responses: "responses"
+        case .chat, .qwenASR: "chat/completions"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .multipart: "Audio Transcriptions"
+        case .responses: "Responses API · audio_url"
+        case .chat: "Chat Completions · input_audio"
+        case .qwenASR: "Qwen-ASR · Data URI"
+        }
+    }
 }
 
 public enum PolishingProtocol: String, Codable, Sendable {
@@ -17,6 +37,8 @@ public struct ModelConnection: Identifiable, Codable, Equatable, Sendable {
     public var id = UUID()
     public var name = ""
     public var purpose: ModelServicePurpose = .polishing
+    // A missing value always means the original file upload, even for a newly supported host.
+    public var transcriptionProtocol: TranscriptionProtocol?
     // Connections saved before Responses support use the original chat endpoint.
     public var polishingProtocol: PolishingProtocol?
     public var baseURL = ""
@@ -26,8 +48,13 @@ public struct ModelConnection: Identifiable, Codable, Equatable, Sendable {
 
     public init() {}
 
+    var audioProtocol: TranscriptionProtocol { transcriptionProtocol ?? .multipart }
+
     var endpoint: String {
-        purpose == .polishing && polishingProtocol == .volcengine ? "responses" : purpose.endpoint
+        switch purpose {
+        case .transcription: audioProtocol.endpoint
+        case .polishing: polishingProtocol == .volcengine ? "responses" : "chat/completions"
+        }
     }
 
     func endpointURL() throws -> URL {

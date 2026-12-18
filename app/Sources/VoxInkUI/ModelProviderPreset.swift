@@ -78,14 +78,28 @@ enum ModelProviderPreset: String, CaseIterable, Identifiable {
         guard purpose == .transcription else { return documentationURL }
         switch self {
         case .siliconFlow: return URL(string: "https://docs.siliconflow.cn/docs/api/audio-transcriptions-post")
+        case .volcengine: return URL(string: "https://docs.volcengine.com/docs/ark/audio-understanding?lang=zh")
+        case .gemini: return URL(string: "https://ai.google.dev/gemini-api/docs/openai#audio-understanding")
+        case .dashScope: return URL(string: "https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference")
+        case .openRouter: return URL(string: "https://openrouter.ai/docs/guides/overview/multimodal/audio")
         case .openAI: return URL(string: "https://developers.openai.com/api/docs/guides/speech-to-text")
         case .groq: return URL(string: "https://console.groq.com/docs/speech-to-text")
         default: return documentationURL
         }
     }
 
+    private var defaultAudioProtocol: TranscriptionProtocol? {
+        switch self {
+        case .siliconFlow, .openAI, .groq, .custom: .multipart
+        case .volcengine, .openRouter: .responses
+        case .gemini: .chat
+        case .dashScope: .qwenASR
+        default: nil
+        }
+    }
+
     func supports(_ purpose: ModelServicePurpose) -> Bool {
-        purpose == .polishing || [.siliconFlow, .openAI, .groq, .custom].contains(self)
+        purpose == .polishing || defaultAudioProtocol != nil
     }
 
     static func available(for purpose: ModelServicePurpose) -> [Self] {
@@ -106,6 +120,9 @@ enum ModelProviderPreset: String, CaseIterable, Identifiable {
             switch self {
             case .siliconFlow: return ("Qwen/Qwen3-ASR-1.7B", "Qwen3 ASR 1.7B")
             case .openAI: return ("gpt-4o-mini-transcribe", "GPT-4o mini Transcribe")
+            case .volcengine: return ("doubao-seed-2-2-turbo-261215", L("豆包 Seed 2.2 Turbo"))
+            case .dashScope: return ("qwen3-asr-flash", "Qwen3 ASR Flash")
+            case .gemini: return ("gemini-4-hydrogen", "Gemini 4 Hydrogen")
             case .groq: return ("whisper-large-v3-turbo", "Whisper Large v3 Turbo")
             default: return nil
             }
@@ -142,7 +159,11 @@ enum ModelProviderPreset: String, CaseIterable, Identifiable {
         connection.baseURL = baseURL
         connection.model = model(for: purpose)
         connection.extraBodyJSON = parameters(for: purpose)
-        if self == .volcengine { connection.polishingProtocol = .volcengine }
+        if purpose == .transcription {
+            connection.transcriptionProtocol = defaultAudioProtocol
+        } else if self == .volcengine {
+            connection.polishingProtocol = .volcengine
+        }
         return connection
     }
 
@@ -151,7 +172,11 @@ enum ModelProviderPreset: String, CaseIterable, Identifiable {
         return available(for: connection.purpose).first { provider in
             guard provider != .custom else { return false }
             var preset = provider.makeConnection(for: connection.purpose)
-            if provider == .volcengine { preset.polishingProtocol = connection.polishingProtocol }
+            if connection.purpose == .transcription {
+                guard preset.audioProtocol == connection.audioProtocol else { return false }
+            } else if provider == .volcengine {
+                preset.polishingProtocol = connection.polishingProtocol
+            }
             return (try? preset.endpointURL()) == endpoint
         } ?? .custom
     }
@@ -160,7 +185,7 @@ enum ModelProviderPreset: String, CaseIterable, Identifiable {
 extension ModelConnection {
     func sharesCredentialEndpoint(with other: Self) throws -> Bool {
         if try endpointURL() == other.endpointURL() { return true }
-        // Ark accepts the same inference key at both of its built-in polishing endpoints.
+        // Ark accepts the same inference key at both official endpoints.
         return ModelProviderPreset.matching(self) == .volcengine && ModelProviderPreset.matching(other) == .volcengine
     }
 }
@@ -218,6 +243,7 @@ struct ModelConnectionDraft {
         let previous = self.provider
         self.provider = provider
         let preset = provider.makeConnection(for: connection.purpose)
+        connection.transcriptionProtocol = preset.transcriptionProtocol
         connection.polishingProtocol = preset.polishingProtocol
         guard provider != .custom else { return }
         if connection.name.isEmpty || connection.name == previous.makeConnection(for: connection.purpose).name {
@@ -241,6 +267,7 @@ struct ModelConnectionDraft {
             if connection.name == previousName { connection.name = "" }
         }
         let preset = provider.makeConnection(for: purpose)
+        connection.transcriptionProtocol = preset.transcriptionProtocol
         connection.polishingProtocol = preset.polishingProtocol
         if provider != .custom {
             connection.baseURL = preset.baseURL
@@ -264,10 +291,24 @@ struct ModelConnectionDraft {
         connection.model = model
     }
 
-    mutating func selectArkProtocol(_ value: PolishingProtocol) {
-        guard ModelProviderPreset.matching(connection) == .volcengine else { return }
-        connection.baseURL = ModelProviderPreset.volcengine.baseURL
+    mutating func selectTranscriptionProtocol(_ value: TranscriptionProtocol) {
+        guard connection.purpose == .transcription, value != connection.audioProtocol else { return }
+        removeExplicitEndpoint()
+        connection.transcriptionProtocol = value
+    }
+
+    mutating func selectPolishingProtocol(_ value: PolishingProtocol) {
+        guard connection.purpose == .polishing, value != (connection.polishingProtocol ?? .openai) else { return }
+        removeExplicitEndpoint()
         connection.polishingProtocol = value
+    }
+
+    // A full endpoint pasted in the address field must not become "/responses/chat/completions".
+    private mutating func removeExplicitEndpoint() {
+        guard let url = URL(string: connection.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.path.hasSuffix("/" + connection.endpoint), var base = try? connection.endpointURL() else { return }
+        for _ in connection.endpoint.split(separator: "/") { base.deleteLastPathComponent() }
+        connection.baseURL = base.absoluteString
     }
 
     var endpointChanged: Bool {

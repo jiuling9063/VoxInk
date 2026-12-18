@@ -2,6 +2,15 @@
 
 记录面向用户的版本变化。验证细节见 `docs/发布验证-*`，旧安装包位于 GitHub Releases。
 
+## [0.1.29] - 2026-12-18
+
+构建 31。
+
+- 语音识别新增火山方舟、阿里云百炼、Google Gemini 和 OpenRouter，已有连接保留原来的模型和请求方式。
+- 火山方舟识别预设使用豆包 Seed 2.2 Turbo。已配置方舟润色的用户可以复用密钥，也可以分别选用不同模型。
+- 自定义识别接口可选 Audio Transcriptions、Responses API、Chat Completions 或 Qwen-ASR。自定义润色也能选用 Responses API。
+- 模型列表会区分音频输入和文字输出。多模态转写结果为空或明确标为未完成时，语落会停止自动写入。
+
 ## [0.1.28] - 2026-12-18
 
 构建 30。
