@@ -7,7 +7,13 @@ import VoxInkCore
 @MainActor public final class AppStore: ObservableObject {
     public enum Phase: Equatable { case ready, loading, recording, transcribing, pasting, cancelling, failed }
     @Published public private(set) var phase: Phase = .ready
-    @Published public private(set) var status = L("准备就绪")
+    @Published public private(set) var status = L("准备就绪") {
+        didSet {
+            if status != oldValue { inputNotice = nil }
+        }
+    }
+    private(set) var inputNotice: String?
+    @Published private(set) var setupCopySucceeded: Bool?
     @Published public private(set) var transcript = ""
     @Published public private(set) var rawTranscript = ""
     @Published public private(set) var polishingEnabled = false
@@ -245,7 +251,7 @@ import VoxInkCore
         polishWarmTask?.cancel(); warmGeneration = UUID(); warmModel = nil
         isInstallingPolishModel = true
         polishInstallationMessage = PolishInstallationStage.preparing.rawValue
-        polishInstallationTask = Task {
+        polishInstallationTask = Task { [self] in
             do {
                 await polishingService.release()
                 try Task.checkCancellation()
@@ -283,10 +289,24 @@ import VoxInkCore
     }
 
     @Published private(set) var sessionHistory: [SessionTranscript] = []
+    private(set) var sessionCharacterCount = 0
 
-    func copyHistory(_ entry: SessionTranscript) -> Bool {
-        guard canStart, sessionHistory.contains(where: { $0.id == entry.id }) else { return false }
-        return clipboardWriter(entry.text)
+    func clearSessionHistory() {
+        guard canStart else { return }
+        sessionCharacterCount = 0
+        sessionHistory.removeAll()
+    }
+
+    func copyHistory(_ entry: SessionTranscript, original: Bool = false) -> Bool {
+        guard canStart, let saved = sessionHistory.first(where: { $0.id == entry.id }) else { return false }
+        setupCopySucceeded = nil
+        guard clipboardWriter(saved.displayedText(original: original)) else { return false }
+        if let id = saved.audioID, id == transcriptAudioID {
+            didCopyResult()
+        } else {
+            cleanUpCopiedAudio(saved.audioID)
+        }
+        return true
     }
     @Published public private(set) var conversionWarning: String?
     @Published public private(set) var elapsed: TimeInterval = 0
@@ -337,6 +357,7 @@ import VoxInkCore
         preferences?.set(windows, forKey: "uuWindowsDevices")
     }
     @Published public private(set) var clipboardCleanupWarning: String = ""
+    func dismissClipboardWarning() { clipboardCleanupWarning = "" }
 
     public func setRemotePasteTiming(_ timing: RemotePasteTiming) {
         guard canStart else { return }
@@ -370,6 +391,22 @@ import VoxInkCore
     @Published private(set) var setupNotice: String?
     @Published var setupHandoffVisible = false
     private var setupDownload: Task<Void, Never>?
+    private var setupDownloadID: UUID?
+    var modelPreparationID: UUID? {
+        guard modelState == .loading else { return nil }
+        return setupDownloadID ?? (phase == .loading && canCancel ? generation : nil)
+    }
+
+    func cancelModelPreparation(_ id: UUID) async {
+        guard id == modelPreparationID else { return }
+        if let setupDownload {
+            setupDownload.cancel()
+            await setupDownload.value
+        } else {
+            await cancel()
+        }
+    }
+
     var transcriptionPreparing: Bool { modelState == .loading || modelInstallationProgress != nil }
     var setupDownloadSummary: String? {
         guard let progress = modelInstallationProgress else { return nil }
@@ -396,23 +433,40 @@ import VoxInkCore
         modelState = .loading
         recovery = nil
         phase = .ready
+        let id = UUID()
+        setupDownloadID = id
         setupDownload = Task { [self] in
-            defer { setupDownload = nil; modelInstallationProgress = nil }
+            defer { setupDownload = nil; setupDownloadID = nil; modelInstallationProgress = nil }
             do {
+                await localRelease?.value
+                try Task.checkCancellation()
                 try await service.prepare(allowDownload: true) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        guard let self, self.setupDownload != nil else { return }
+                        guard let self, self.setupDownloadID == id else { return }
                         self.modelInstallationProgress = progress
                     }
                 }
                 try Task.checkCancellation()
                 modelState = .ready
-                if canStart { status = L("准备就绪 · 本地模型已加载") }
+                if canStart && phase == .ready { status = L("准备就绪 · 本地模型已加载") }
             } catch {
+                if Task.isCancelled {
+                    await service.cancel()
+                    modelState = .needsDownload
+                    if canStart && phase == .ready && !fixedTextTestArmed && !setupTrialCanConfirm {
+                        status = L("已取消模型准备，可稍后继续。")
+                        if !isShowingSetup { recovery = .installModel }
+                    }
+                    return
+                }
                 modelState = .needsDownload
-                setupNotice = L("模型安装未完成，请检查网络与可用磁盘空间后继续。已保留下载进度。")
+                if isShowingSetup { setupNotice = incompleteDownloadMessage }
+                else if canStart && phase == .ready { fail(incompleteDownloadMessage, recovery: .installModel) }
             }
         }
+    }
+    private var incompleteDownloadMessage: String {
+        L("模型安装未完成，请检查网络与可用磁盘空间后继续。已保留下载进度。")
     }
     public var isShowingSetup: Bool { !setupCompleted && !setupDeferred }
     @Published public private(set) var recovery: RecoveryAction?
@@ -424,6 +478,8 @@ import VoxInkCore
     private var retainedTarget: PasteTarget?
     private var transcriptAudioID: UUID?
     private var retryingAudioID: UUID?
+    private var checkingRecovery = false
+    private var savingRecovery = false
     private var maintenanceTask: Task<Void, Never>?
     @Published public private(set) var interfaceLanguage: InterfaceLanguage
     @Published public private(set) var speechLanguage: SpeechLanguage
@@ -436,7 +492,8 @@ import VoxInkCore
     private var suspendShortcut: (() -> Void)?
     private var holdRecording = false
     private var recordingStartupGeneration: UUID?
-    private var systemSleeping = false
+    @Published private var systemSleeping = false
+    private var interruptedDeliveryGeneration: UUID?
     private let service: any TranscriptionService
     public let dictionary: UserDictionaryController?
     private let pasteService: any PasteService
@@ -465,7 +522,7 @@ import VoxInkCore
 
     func reconcileInputDevices(_ devices: [InputDevice], default current: InputDevice?) {
         let missing = selectedDeviceUID.map { uid in !devices.contains { $0.id == uid } } ?? false
-        if missing || current?.id != defaultInput?.id { interruptRecording() }
+        if missing || (selectedDeviceUID == nil && current?.id != defaultInput?.id) { interruptRecording() }
         inputDevices = devices
         defaultInput = current
         if missing {
@@ -478,19 +535,43 @@ import VoxInkCore
     private let audioPreparer: @Sendable (URL) async throws -> URL
     private let audioCleaner: @Sendable (URL) -> Void
     private var localRecognition: UUID?
-    private var generation = UUID()
+    private var localRelease: Task<Void, Never>?
+    private var localModelVerified = false
+
+    // A local retry can start the worker and then fail before reporting a ready model.
+    private func releaseLocalModel() {
+        if modelState == .ready { localModelVerified = true }
+        modelState = .notLoaded
+        localRelease = Task { [service] in await service.cancel() }
+    }
+
+    private var generation = UUID() {
+        didSet { if setupCopySucceeded != nil { setupCopySucceeded = nil } }
+    }
     private var operation: Task<Void, Never>?
     private var audioOperation: Task<Void, Never>?
     private var connectionTestID: UUID?
+
+    func activeConnectionTest(for id: UUID) -> UUID? {
+        guard connectionTestConnectionID == id, phase == .loading, connectionTestID == generation else { return nil }
+        return connectionTestID
+    }
+
+    func cancelConnectionTest(_ id: UUID) async {
+        guard id == connectionTestID, id == generation, phase == .loading else { return }
+        await cancel()
+    }
+
     private var cancellationTask: Task<Void, Never>?
     private var meterTask: Task<Void, Never>?
-    public var canStart: Bool { !isRecordingShortcut && (phase == .ready || phase == .failed) }
+    public var canStart: Bool { !isShuttingDown && !isRecordingShortcut && (phase == .ready || phase == .failed) }
+    public var canStartAudio: Bool { canStart && setupDownload == nil && !systemSleeping }
     public var canRecord: Bool {
-        canStart && microphoneAuthorization == .authorized && transcriptionReady
+        canStartAudio && microphoneAuthorization == .authorized && transcriptionReady
     }
-    public var canCancel: Bool { phase == .loading || phase == .recording || phase == .transcribing || phase == .pasting }
+    public var canCancel: Bool { !checkingRecovery && (phase == .loading || phase == .recording || phase == .transcribing || phase == .pasting) }
     public var canPasteAgain: Bool { canStart && lastTarget != nil && !transcript.isEmpty }
-    public var canRetryAudio: Bool { setupDownload == nil && canStart && retainedAudio.map { $0.expiresAt > Date() } == true }
+    public var canRetryAudio: Bool { canStartAudio && retainedAudio.map { $0.expiresAt > Date() } == true }
     public var repasteTargetName: String? { lastTarget?.name }
     public var inputReady: Bool { canRecord && pastePermissionGranted && shortcutAvailable }
     public var canCompleteSetup: Bool {
@@ -635,6 +716,7 @@ import VoxInkCore
         refreshPolishDevice(); schedulePolishWarmup()
         guard canStart else { return }
         let token = UUID(); generation = token
+        checkingRecovery = true
         phase = .loading; status = L("正在检查未完成录音…")
         let task = Task {
             await dictionary?.load()
@@ -653,6 +735,7 @@ import VoxInkCore
                 guard generation == token else { return }
                 recoveryStorageWarning = L("未能检查保留录音，请检查磁盘空间与访问权限。")
             }
+            checkingRecovery = false
             phase = .ready
             startRecoveryMaintenance()
             warmUp()
@@ -699,6 +782,11 @@ import VoxInkCore
         }
     }
 
+    func deleteRetainedAudio(ifMatching id: UUID) {
+        guard retainedAudio?.id == id else { return }
+        deleteRetainedAudio()
+    }
+
     public func deleteRetainedAudio() {
         guard canStart, let record = retainedAudio else { return }
         let token = UUID(); generation = token
@@ -712,7 +800,8 @@ import VoxInkCore
         operation = task; audioOperation = task
     }
 
-    @Published private(set) var localRetryAvailable = false
+    @Published private var localRetryAudioID: UUID?
+    var localRetryAvailable: Bool { localRetryAudioID != nil && localRetryAudioID == retainedAudio?.id }
 
     public func retryRetainedAudio(useLocal: Bool = false) {
         guard !useLocal || localRetryAvailable else { return }
@@ -723,34 +812,43 @@ import VoxInkCore
         retryingAudioID = record.id
         phase = .transcribing; status = L("正在重试识别…")
         let task = Task {
-            defer { if retryingAudioID == record.id { retryingAudioID = nil } }
+            defer {
+                if retryingAudioID == record.id { retryingAudioID = nil }
+                if useLocal && modelServices.transcriptionID != nil { releaseLocalModel() }
+            }
             guard generation == token, !Task.isCancelled else { return }
             let retention = await recognize(record.url, token: token, useLocal: useLocal)
             guard generation == token else { return }
-            if retention == .transcript, phase == .ready {
-                transcriptAudioID = record.id; lastTarget = target
+            updateLocalRetry(for: record.id, after: retention)
+            if case let .transcript(entryID) = retention {
+                associateAudio(record.id, with: entryID)
+                lastTarget = target
                 status = L("重试识别完成，请复制或手动重新粘贴")
-            } else if retention == .discard { await discardAudio(record.id) }
+            } else if case .discard = retention {
+                phase = .loading
+                await discardAudio(record.id)
+                if generation == token { phase = .ready }
+            }
         }
         operation = task; audioOperation = task
     }
 
     public func shutdown() async {
-        setupDownload?.cancel()
-        if setupDownload != nil { await service.cancel(); await setupDownload?.value }
-        deviceMonitor.stop()
         isShuttingDown = true
+        setupDownload?.cancel()
+        deviceMonitor.stop()
         pressureSource?.cancel(); pressureSource = nil
         warmGeneration = UUID()
         polishWarmTask?.cancel()
         polishInstallationTask?.cancel()
         maintenanceTask?.cancel(); maintenanceTask = nil
         // Invalidate the input before releasing workers: release errors must not trigger a fallback paste.
-        if canCancel || phase == .cancelling {
-            let keepPrevious = retryingAudioID == nil && phase != .transcribing && phase != .recording && phase != .pasting
-            await cancel(preserveRetainedAudio: keepPrevious)
+        if canCancel || checkingRecovery || phase == .cancelling {
+            await cancel(preserveRetainedAudio: true)
         }
+        await localRelease?.value
         await service.cancel()
+        await setupDownload?.value
         await polishingService.release()
         await polishWarmTask?.value
         polishWarmTask = nil
@@ -777,6 +875,7 @@ import VoxInkCore
     }
 
     private func clearSetupTrial() {
+        setupCopySucceeded = nil
         fixedTextGeneration = nil
         confirmedDeliveryGeneration = nil
         setupTrialKind = nil
@@ -856,7 +955,9 @@ import VoxInkCore
 
     public func copySetupTestText() {
         guard canStart else { return }
-        status = clipboardWriter(L("语落固定文字测试：中文、English、123。")) ? L("已复制") : L("复制失败，请重试")
+        let copied = clipboardWriter(L("语落固定文字测试：中文、English、123。"))
+        status = copied ? L("已复制") : L("复制失败，请重试")
+        setupCopySucceeded = copied
     }
 
     public func confirmSetupTrial(_ appeared: Bool) {
@@ -899,6 +1000,9 @@ import VoxInkCore
         guard canStart else { return }
         if fixedTextTestArmed { stopSetupTextTest() } else { clearSetupTrial() }
         setupDeferred = true
+        if modelState == .needsDownload, modelServices.transcriptionID == nil, recovery == nil {
+            fail(incompleteDownloadMessage, recovery: .installModel)
+        }
         saveSetupProgress()
     }
 
@@ -968,6 +1072,8 @@ import VoxInkCore
         operation = Task {
             guard generation == token, !Task.isCancelled else { return }
             do {
+                await localRelease?.value
+                try Task.checkCancellation()
                 try await service.prepare(allowDownload: allowDownload, progress: report)
                 guard generation == token else { return }
                 modelInstallationProgress = nil
@@ -986,14 +1092,14 @@ import VoxInkCore
     }
 
     public func beginRecording() {
-        guard canStart else { return }
+        guard canStartAudio else { return }
         clearSetupTrial()
         holdRecording = false
         beginRecording(target: nil)
     }
 
     private func beginRecording(target: PasteTarget?) {
-        guard canStart, setupDownload == nil, !systemSleeping else { return }
+        guard canStartAudio else { return }
         activeTarget = target; lastTarget = nil; pasteOutcome = nil; recovery = nil
         shortcutTargetName = target?.name
         let token = UUID(); generation = token
@@ -1037,20 +1143,16 @@ import VoxInkCore
 
     func handleSystemSleepChange(sleeping: Bool) {
         systemSleeping = sleeping
+        // A completed recognition is still useful, but its pre-sleep destination may be stale.
+        interruptedDeliveryGeneration = generation
+        if fixedTextTestArmed {
+            clearSetupTrial()
+            status = PasteOutcome.cancelledBeforeSend.message
+        }
+        if phase == .pasting { pasteService.cancel() }
         shortcutIsHeld = false
         holdRecording = false
-        if phase == .loading, recordingStartupGeneration == generation {
-            recordingStartupGeneration = nil
-            recorder.cancel()
-            generation = UUID()
-            operation?.cancel(); operation = nil
-            activeTarget = nil
-            clearSetupTrial()
-            fail(L("录音设备已断开"), recovery: .deviceDisconnected)
-        } else {
-            // Wake also covers a missed sleep notification or a missing key-up event.
-            interruptRecording()
-        }
+        interruptRecording()
         if !sleeping {
             refreshInputDevices()
             if !isRecordingShortcut, let registerShortcut {
@@ -1061,12 +1163,22 @@ import VoxInkCore
     }
 
     private func interruptRecording() {
+        if phase == .loading, recordingStartupGeneration == generation {
+            recordingStartupGeneration = nil
+            recorder.cancel()
+            generation = UUID()
+            operation?.cancel(); operation = nil
+            activeTarget = nil
+            clearSetupTrial()
+            fail(L("录音设备已断开"), recovery: .deviceDisconnected)
+            holdRecording = false
+            return
+        }
         guard phase == .recording else { return }
         meterTask?.cancel(); meterTask = nil
         holdRecording = false
         level = 0
         clearSetupTrial()
-        localRetryAvailable = false
         activeTarget = nil
         lastTarget = nil
         closeRecording(interrupted: true)
@@ -1074,6 +1186,7 @@ import VoxInkCore
 
     public func finishRecording() {
         guard phase == .recording else { return }
+        if recorder.sample().elapsed >= 60 { recordingLimitReached = true }
         guard recorder.isRecording || recordingLimitReached else { interruptRecording(); return }
         holdRecording = false
         meterTask?.cancel(); meterTask = nil
@@ -1099,22 +1212,11 @@ import VoxInkCore
             guard generation == token, !Task.isCancelled else { audioCleaner(url); return }
             if interrupted {
                 defer { audioCleaner(url) }
-                do {
-                    if let audioRecovery {
-                        let record = try await audioRecovery.save(url)
-                        guard token == generation else { _ = await discardAudio(record.id); return }
-                        retainedAudio = record
-                        retainedTarget = nil
-                        transcriptAudioID = nil
-                        recoveryStorageWarning = nil
-                    }
-                } catch {
-                    guard token == generation else { return }
-                    recoveryStorageWarning = L("录音未能保留，无法重试；请检查磁盘空间与访问权限。")
-                }
+                await saveRecovery(url, token: token, target: nil, retention: .audio)
                 guard token == generation else { return }
                 fail(L("录音设备已断开"), recovery: .deviceDisconnected)
             } else {
+                if recorder.lastRecordingReachedLimit { recordingLimitReached = true }
                 await transcribePrepared(url)
             }
         }
@@ -1123,7 +1225,7 @@ import VoxInkCore
     }
 
     public func importAudio(_ url: URL) {
-        guard setupDownload == nil, canStart else { return }
+        guard canStartAudio else { return }
         clearSetupTrial()
         activeTarget = nil; lastTarget = nil; shortcutTargetName = nil; pasteOutcome = nil; recovery = nil
         recordingLimitReached = false
@@ -1149,37 +1251,89 @@ import VoxInkCore
         defer { audioCleaner(url) }
         phase = .transcribing
         if let previous = retainedAudio {
-            let deleted = await discardAudio(previous.id)
-            guard generation == token else { return }
-            guard deleted else {
+            do { try await audioRecovery?.checkReplacement(of: previous.id) }
+            catch {
+                guard generation == token else { return }
+                recoveryStorageWarning = L("保留录音未能删除，请检查磁盘访问权限后再次删除。")
                 fail(L("请先删除上一条保留录音，再开始新的识别。"), recovery: .recordAgain)
                 return
             }
         }
-        transcriptAudioID = nil
+        guard generation == token, !Task.isCancelled else { return }
         let target = activeTarget
+        let previousID = retainedAudio?.id
         let retention = await recognize(url, token: token)
-        guard retention != .discard, generation == token, let audioRecovery else { return }
+        if case .discard = retention { return }
+        guard generation == token, audioRecovery != nil else { return }
         let finalPhase = phase
         let finalStatus = status
         phase = .transcribing
+        await saveRecovery(url, token: token, target: target, retention: retention)
+        guard generation == token else { return }
+        phase = finalPhase
+        status = finalStatus
+        guard let saved = retainedAudio, saved.id != previousID else { return }
+        switch retention {
+        case .unclearSpeech: reportUnclearSpeech(canRetry: true)
+        case .emptyText: status = L("没有识别到文字，请重试。")
+        case .detectionFailed: status = L("语音检测暂不可用，请重试或重新录音。")
+        default:
+            if recovery == .reloadModel { status = recognitionFailureMessage(canRetry: true) }
+        }
+    }
+
+    private func saveRecovery(_ url: URL, token: UUID, target: PasteTarget?, retention: RecognitionRetention) async {
+        guard let audioRecovery else { return }
+        let replacing = retainedAudio != nil
+        savingRecovery = true
+        defer { savingRecovery = false }
         do {
             let record = try await audioRecovery.save(url)
-            guard generation == token, !Task.isCancelled else {
+            // A successful replacement already owns the only slot. Never discard both recordings.
+            if !replacing && (generation != token || Task.isCancelled) {
+                if isShuttingDown && !Task.isCancelled { return }
                 if !(await discardAudio(record.id)) { retainedAudio = record }
                 return
             }
             retainedAudio = record; retainedTarget = target
-            transcriptAudioID = retention == .transcript ? record.id : nil
+            updateLocalRetry(for: record.id, after: retention)
+            transcriptAudioID = nil
+            if case let .transcript(entryID) = retention { associateAudio(record.id, with: entryID) }
             recoveryStorageWarning = nil
         } catch {
             guard generation == token else { return }
-            recoveryStorageWarning = L("录音未能保留，无法重试；请检查磁盘空间与访问权限。")
+            recoveryStorageWarning = retainedAudio == nil
+                ? L("录音未能保留，无法重试；请检查磁盘空间与访问权限。")
+                : L("本次录音未保存。重试和删除只针对上一条录音。请检查磁盘空间与访问权限。")
         }
-        phase = finalPhase; status = finalStatus
     }
 
-    private enum RecognitionRetention { case discard, audio, transcript }
+    private enum RecognitionRetention {
+        case discard, audio, cloudFailure, unclearSpeech, emptyText, detectionFailed, transcript(UUID)
+    }
+
+    private func updateLocalRetry(for id: UUID, after retention: RecognitionRetention) {
+        if case .cloudFailure = retention, modelState == .ready || localModelVerified || ModelLocations.hasInstalledModel() {
+            localRetryAudioID = id
+        } else { localRetryAudioID = nil }
+    }
+
+    private func recognitionFailureMessage(canRetry: Bool) -> String {
+        canRetry ? L("识别失败。可重试识别，或重新加载模型。") : L("识别失败，请重新加载模型。")
+    }
+
+    private func reportUnclearSpeech(canRetry: Bool) {
+        status = canRetry ? L("没有检测到清晰语音，未写入文字。可重试或删除本次录音。")
+                          : L("没有检测到清晰语音，未写入文字。")
+        inputNotice = L("未听清语音")
+    }
+
+    private func associateAudio(_ id: UUID, with entryID: UUID) {
+        transcriptAudioID = id
+        if let index = sessionHistory.firstIndex(where: { $0.id == entryID }) {
+            sessionHistory[index].audioID = id
+        }
+    }
 
     // Keep unrecognized audio separate from the previous transcript.
     private func recognize(_ url: URL, token: UUID, useLocal: Bool = false) async -> RecognitionRetention {
@@ -1190,7 +1344,6 @@ import VoxInkCore
         let selectedPolishModel = effectivePolishModel
         let selectedPolishPreference = polishPreference
         let selectedPolishStyle = polishStyle
-        localRetryAvailable = false
         let cloudTranscription = !useLocal && modelServices.transcriptionID != nil
         let cloudPolishing = modelServices.polishingID != nil
         polishMessage = ""
@@ -1204,7 +1357,11 @@ import VoxInkCore
             else { transcriber = service }
             let raw: String
             do {
-                if !cloudTranscription { localRecognition = token }
+                if !cloudTranscription {
+                    await localRelease?.value
+                    guard generation == token, !Task.isCancelled else { return .discard }
+                    localRecognition = token
+                }
                 defer { if localRecognition == token { localRecognition = nil } }
                 raw = try await transcriber.transcribe(url: url, language: language)
             }
@@ -1213,8 +1370,10 @@ import VoxInkCore
             let converted = LanguageTextProcessor.process(raw, language: language, output: output, dictionary: dictionarySnapshot)
             var text = converted.text
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                fail(L("没有识别到文字，请重试。"), recovery: .recordAgain); return .audio
+                fail(retryingAudioID == nil ? L("没有识别到文字，请重新录音。") : L("没有识别到文字，请重试。"), recovery: .recordAgain)
+                return .emptyText
             }
+            transcriptAudioID = nil
             rawTranscript = raw
             let warnings = [converted.warning, dictionaryUnavailable ? L("词典暂不可用，本次使用基础文字规则") : nil].compactMap { $0 }
             conversionWarning = warnings.isEmpty ? nil : warnings.joined(separator: "；")
@@ -1263,7 +1422,9 @@ import VoxInkCore
             } else if shouldPolish {
                 polishMessage = L("当前没有适合且可用的润色模型，本次使用未润色文字。")
             }
-            sessionHistory.insert(SessionTranscript(text: text, date: Date()), at: 0)
+            let entry = SessionTranscript(text: text, original: raw, date: Date())
+            sessionCharacterCount += text.count
+            sessionHistory.insert(entry, at: 0)
             if recordingLimitReached, let target = activeTarget {
                 // Keep the target so "重新粘贴" works once the user has checked the text.
                 lastTarget = target; activeTarget = nil
@@ -1273,16 +1434,19 @@ import VoxInkCore
                 await deliver(text, to: target, token: token)
                 switch pasteOutcome {
                 case .sent, .sentWithCleanupFailure, .cancelledAfterSend: return .discard
-                default: return .transcript
+                default: return .transcript(entry.id)
                 }
             } else { phase = .ready; status = L("识别完成") }
-            return .transcript
+            return .transcript(entry.id)
         } catch is CancellationError {
+            guard generation == token else { return .discard }
+            activeTarget = nil
+            phase = .ready; status = L("已取消 · 未发出粘贴")
             return .discard
         } catch let error as CloudServiceError {
             guard generation == token, !Task.isCancelled else { return .discard }
-            localRetryAvailable = cloudTranscription && (modelState == .ready || ModelLocations.hasInstalledModel())
             fail(error.localizedDescription, recovery: .configureService)
+            return cloudTranscription ? .cloudFailure : .audio
         } catch let error as ModelInstallationError {
             guard generation == token else { return .discard }
             failModelInstallation(error)
@@ -1291,20 +1455,23 @@ import VoxInkCore
             activeTarget = nil
             phase = .ready
             status = L("没有检测到有效音频，请检查麦克风或重新录音。未写入文字。")
+            inputNotice = L("未检测到声音")
             return .discard
         } catch is SpeechActivityError {
             guard generation == token else { return .discard }
-            fail(L("语音检测暂不可用，请重试或重新录音。"), recovery: .recordAgain)
+            fail(retryingAudioID == nil ? L("语音检测暂不可用，请重新录音。") : L("语音检测暂不可用，请重试或重新录音。"), recovery: .recordAgain)
+            return .detectionFailed
         } catch QwenTranscriptionService.ServiceError.noSpeechDetected {
             guard generation == token else { return .discard }
             activeTarget = nil
             phase = .ready
-            status = L("没有检测到清晰语音，未写入文字。可重试或删除本次录音。")
+            reportUnclearSpeech(canRetry: retryingAudioID != nil)
+            return .unclearSpeech
         } catch {
             guard generation == token else { return .discard }
             if !cloudTranscription { modelState = .failed }
-            else { localRetryAvailable = modelState == .ready || ModelLocations.hasInstalledModel() }
-            fail(L("识别失败。可重试识别，或重新加载模型。"), recovery: .reloadModel)
+            fail(recognitionFailureMessage(canRetry: retryingAudioID != nil), recovery: .reloadModel)
+            return cloudTranscription ? .cloudFailure : .audio
         }
         return .audio
     }
@@ -1314,8 +1481,10 @@ import VoxInkCore
             await cancellationTask.value
             return
         }
+        guard !checkingRecovery || isShuttingDown else { return }
         clearSetupTrial()
-        let preserveEarlierAudio = preserveRetainedAudio || phase == .recording
+        // Only a retry owns an existing recording. A late save cleans up its own new ID.
+        let cancelledRetry = preserveRetainedAudio ? nil : retryingAudioID
         let preparingModel = setupDownload == nil && phase == .loading && modelState == .loading
         let interruptWorker = preparingModel || localRecognition != nil
         let pendingModelOperation = preparingModel ? operation : nil
@@ -1326,7 +1495,8 @@ import VoxInkCore
         holdRecording = false
         pasteService.cancel()
         let pendingAudioOperation = audioOperation
-        operation?.cancel(); operation = nil
+        if !isShuttingDown || !savingRecovery || retainedAudio != nil { operation?.cancel() }
+        operation = nil
         audioOperation = nil
         meterTask?.cancel(); meterTask = nil
         recorder.cancel(); level = 0
@@ -1335,10 +1505,11 @@ import VoxInkCore
             if interruptWorker { await service.cancel() }
             await pendingModelOperation?.value
             await pendingAudioOperation?.value
+            if let cancelledRetry, retainedAudio?.id == cancelledRetry { await discardAudio(cancelledRetry) }
         }
         cancellationTask = task
         await task.value
-        if !preserveEarlierAudio, let record = retainedAudio { await discardAudio(record.id) }
+        checkingRecovery = false
         if interruptWorker {
             modelState = .notLoaded
             modelInstallationProgress = nil
@@ -1369,21 +1540,33 @@ import VoxInkCore
 
     public func copyResult() { copyResult(original: false) }
 
-    func copyResult(original: Bool) {
+    @discardableResult func copyResult(original: Bool) -> Bool {
         let text = original ? rawTranscript : transcript
-        guard canStart, !text.isEmpty else { return }
+        guard canStart, !text.isEmpty else { return false }
         // The status change re-renders the HUD; it must not repeat the 60-second notice.
         recordingLimitReached = false
-        guard clipboardWriter(text) else { status = L("复制失败，请重试"); return }
+        setupCopySucceeded = nil
+        guard clipboardWriter(text) else { status = L("复制失败，请重试"); return false }
+        didCopyResult()
+        return true
+    }
+
+    private func didCopyResult() {
+        recordingLimitReached = false
         status = L("已复制")
         if recovery == .fieldUnavailable { recovery = nil; phase = .ready }
-        guard let id = transcriptAudioID else { return }
+        cleanUpCopiedAudio(transcriptAudioID)
+    }
+
+    private func cleanUpCopiedAudio(_ audioID: UUID?) {
+        guard let id = audioID, retainedAudio?.id == id else { return }
+        let previousPhase = phase
         let token = UUID(); generation = token
         phase = .loading
         let task = Task {
             await discardAudio(id)
             guard generation == token else { return }
-            phase = .ready
+            phase = previousPhase
         }
         operation = task; audioOperation = task
     }
@@ -1497,9 +1680,17 @@ import VoxInkCore
     }
 
     public func handleShortcutCancelled() {
-        guard canCancel else { return }
+        shortcutIsHeld = false
+        guard let token = cancellableOperationID else { return }
         holdRecording = false
-        Task { await cancel() }
+        Task { await cancelOperation(token) }
+    }
+
+    var cancellableOperationID: UUID? { canCancel ? generation : nil }
+
+    func cancelOperation(_ token: UUID) async {
+        guard token == cancellableOperationID else { return }
+        await cancel()
     }
 
     public func handleShortcutReleased() {
@@ -1515,6 +1706,7 @@ import VoxInkCore
             recorder.cancel()
             holdRecording = false; activeTarget = nil; level = 0
             phase = .ready; status = L("按住时间过短，未识别或写入文字")
+            inputNotice = L("按住时间过短")
         }
     }
 
@@ -1544,6 +1736,10 @@ import VoxInkCore
             do { try await Task.sleep(for: delay) } catch { return }
             guard generation == token, !Task.isCancelled else { return }
             phase = .ready
+            guard interruptedDeliveryGeneration != token, !systemSleeping else {
+                status = PasteOutcome.cancelledBeforeSend.message
+                return
+            }
             fixedTextGeneration = token
             handleGlobalShortcut()
         }
@@ -1552,6 +1748,11 @@ import VoxInkCore
     public func handleGlobalShortcut() {
         if phase == .recording { finishRecording(); return }
         guard canStart, remoteSystemRequest == nil else { return }
+        guard fixedTextTestArmed || canStartAudio else {
+            holdRecording = false
+            status = setupDownloadSummary ?? transcriptionStatus
+            return
+        }
         guard let target = pasteService.captureTarget() else {
             fail(L("请先切换到目标应用的输入框，再按 \(shortcutCombination.title)"), recovery: .checkTarget)
             return
@@ -1587,7 +1788,6 @@ import VoxInkCore
             }
             operation = task; audioOperation = task
         } else {
-            guard setupDownload == nil else { return }
             if isTrialTarget {
                 setupTrialKind = .speech
                 setupProgress.speechConfirmed = false
@@ -1623,7 +1823,7 @@ import VoxInkCore
         return L("已配置：\(connection.name)")
     }
 
-    public var canEditModelServices: Bool { setupDownload == nil && canStart && !isInstallingPolishModel && !isShuttingDown }
+    public var canEditModelServices: Bool { setupDownload == nil && canStart && !isInstallingPolishModel }
 
     func saveAndSelectModelConnection(_ connection: ModelConnection, apiKey: String?,
                                       clearKey: Bool = false, reuseKeyFrom sourceID: UUID? = nil) throws {
@@ -1740,6 +1940,7 @@ import VoxInkCore
 
     public func selectModelService(_ id: UUID?, for purpose: ModelServicePurpose) throws {
         guard canEditModelServices else { throw CloudServiceError.busy }
+        let leavingLocalTranscription = purpose == .transcription && modelServices.transcriptionID == nil && id != nil
         var next = modelServices
         if purpose == .transcription { next.transcriptionID = id }
         else { next.polishingID = id }
@@ -1754,7 +1955,11 @@ import VoxInkCore
             setupProgress.speechConfirmed = false
             saveSetupProgress()
             if id == nil { warmUp() }
-            else { status = transcriptionStatus }
+            else {
+                // A cold worker can return empty text before the UI marks the model ready.
+                if leavingLocalTranscription { releaseLocalModel() }
+                status = transcriptionStatus
+            }
         }
     }
 
@@ -1815,15 +2020,16 @@ import VoxInkCore
 
     private func deliver(_ text: String, to target: PasteTarget, token: UUID) async {
         phase = .pasting; status = L("正在写入 \(target.name)…")
-        let outcome = await pasteService.paste(text: text, to: target, sessionID: token)
-        pasteOutcome = outcome
-        guard generation == token else { return }
-        switch outcome {
-        case .sent, .sentWithCleanupFailure, .cancelledAfterSend:
-            if let id = transcriptAudioID { await discardAudio(id) }
-            guard generation == token else { return }
-        default: break
+        let audioID = transcriptAudioID
+        let outcome: PasteOutcome
+        if interruptedDeliveryGeneration == token || systemSleeping {
+            outcome = .cancelledBeforeSend
+        } else {
+            outcome = await pasteService.paste(text: text, to: target, sessionID: token)
         }
+        pasteOutcome = outcome
+        if outcome.wasIssued, let audioID { await discardAudio(audioID) }
+        guard generation == token else { return }
         activeTarget = nil
         switch outcome {
         case .fieldUnavailable: phase = .failed; recovery = .fieldUnavailable

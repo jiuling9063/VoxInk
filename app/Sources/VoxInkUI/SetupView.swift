@@ -28,7 +28,10 @@ struct SetupView: View {
             case .remote: remote
             case .trial: trial
             }
-            if store.phase == .failed && store.setupBlockingHint != store.status {
+            if let token = store.modelPreparationID {
+                Button(L("取消准备")) { Task { await store.cancelModelPreparation(token) } }
+            }
+            if (store.phase == .failed || store.inputNotice != nil) && store.setupBlockingHint != store.status {
                 Text(store.status).font(.caption).foregroundStyle(theme.caution)
             }
         }
@@ -156,7 +159,14 @@ struct SetupView: View {
                 Divider()
                 if store.transcriptionReady && !store.fixedTextTestArmed { fixedTest }
                 Text(L("1. 复制测试文字，切换到同一个输入框，手动粘贴。此操作会替换当前剪贴板。"))
-                Button(L("复制测试文字")) { store.copySetupTestText() }
+                HStack {
+                    Button(L("复制测试文字")) { store.copySetupTestText() }.disabled(!store.canStart)
+                    if let copied = store.setupCopySucceeded {
+                        Label(copied ? L("已复制") : L("复制失败，请勿粘贴"),
+                              systemImage: copied ? "checkmark.circle" : "exclamationmark.triangle")
+                            .font(.callout).foregroundStyle(copied ? theme.accent : theme.caution)
+                    }
+                }
                 if progress.usage.needsRemote {
                     Text(L("2. 手动粘贴也失败：检查远程连接与两端剪贴板同步；出现旧文字时，尝试更长的同步等待。"))
                 }

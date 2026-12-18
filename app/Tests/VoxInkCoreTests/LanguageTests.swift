@@ -37,6 +37,13 @@ struct LanguageTests {
         #expect(Localization.text("语音语言", language: .traditionalChinese) == "語音語言")
     }
 
+    @Test func englishHistoryUsesSingularForOne() {
+        #expect(Localization.text("1 条转录", language: .english) == "1 transcript")
+        #expect(Localization.text("\(2) 条转录", language: .english) == "2 transcripts")
+        #expect(Localization.text("1 字符", language: .english) == "1 character")
+        #expect(Localization.text("字符", language: .english) == "characters")
+    }
+
     @Test func interpolatedUserTextIsNotInterpretedAsAnotherPlaceholder() {
         let value = Localization.text("\("{1}") 不可用，仍使用 \("⌥ Space")", language: .english)
         #expect(value == "{1} unavailable; keeping ⌥ Space")

@@ -39,6 +39,63 @@ private actor DictionaryMemoryStore: UserDictionaryStorage {
 }
 
 @MainActor struct UserDictionaryControllerTests {
+    @Test func csvFilePreviewPreservesSnapshotDuringEditsAndEnforcesByteLimit() async throws {
+        let storage = DictionaryMemoryStore(); let controller = UserDictionaryController(storage: storage)
+        await controller.load()
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).csv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let header = "source,replacement\n\n", row = "a,b\n"
+        let count = (UserDictionaryCSV.maximumBytes - header.utf8.count) / row.utf8.count
+        var data = Data((header + String(repeating: row, count: count)).utf8)
+        try #require(data.count == UserDictionaryCSV.maximumBytes)
+        try data.write(to: url)
+
+        var ranOnMainActor = false
+        let pending = Task { @MainActor in
+            ranOnMainActor = true
+            return await controller.save(source: "a", replacement: "c")
+        }
+        let preview = try await controller.previewImport(from: url)
+        #expect(ranOnMainActor)
+        #expect(await pending.value)
+        #expect(preview.original.isEmpty)
+        #expect(preview.additions.count == 1 && preview.duplicates == count - 1)
+        #expect(preview.notices.isEmpty && preview.blockingError == nil)
+        #expect(await !controller.importConfirmed(preview))
+        #expect(await storage.writes == 1)
+
+        data.append(10)
+        try data.write(to: url)
+        await #expect(throws: UserDictionaryCSV.FormatError.self) { try await controller.previewImport(from: url) }
+    }
+
+    @Test func csvImportChecksByteLimitBeforeReusingEquivalentTerms() async throws {
+        let controller = UserDictionaryController(storage: DictionaryMemoryStore())
+        await controller.load()
+        let padding = String(repeating: " ", count: 510)
+        let data = Data("source,replacement\n\(padding)é,b\n\(padding)e\u{301},b\n".utf8)
+        let preview = try controller.previewImport(data)
+        #expect(preview.additions.map(\.source) == ["é"])
+        #expect(preview.invalid == 1 && preview.duplicates == 0)
+    }
+
+    @Test func csvRepeatedRowsKeepIndividualNoticesAndCounts() async throws {
+        let controller = UserDictionaryController(storage: DictionaryMemoryStore())
+        await controller.load()
+        let data = Data("source,replacement\n雨落,语落\n雨落,VoxInk\n123,456\n 雨落 , 语落 \n123,456\n雨落,VoxInk\n".utf8)
+        let preview = try controller.previewImport(data)
+        #expect(preview.additions.count == 1 && preview.duplicates == 1)
+        #expect(preview.conflicts == 2 && preview.invalid == 2)
+        let invalid = UserDictionaryError.invalidTerm.localizedDescription
+        let source = "雨落", target = "语落"
+        #expect(preview.notices == [
+            L("第 \(3) 行：\(source) 已有写法“\(target)”，跳过冲突项。"),
+            L("第 \(4) 行：\(invalid)"),
+            L("第 \(6) 行：\(invalid)"),
+            L("第 \(7) 行：\(source) 已有写法“\(target)”，跳过冲突项。")
+        ])
+    }
+
     @Test func csvImportPreviewsConflictsAndSavesOnlyNewEntries() async throws {
         let storage = DictionaryMemoryStore(); let controller = UserDictionaryController(storage: storage)
         await controller.load()

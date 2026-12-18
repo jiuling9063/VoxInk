@@ -105,6 +105,34 @@ private actor QuickTranscriber: TranscriptionService {
         #expect(store.phase == .ready)
     }
 
+    @Test func wakeInvalidatesPendingFixedTextAndInFlightPaste() async throws {
+        let paste = StubPaste()
+        let store = AppStore(service: QuickTranscriber(), pasteService: paste, preferences: nil)
+        store.armFixedTextTest()
+        try #require(store.fixedTextTestArmed)
+        store.handleSystemSleepChange(sleeping: true)
+        #expect(!store.fixedTextTestArmed)
+        store.handleSystemSleepChange(sleeping: false)
+        store.scheduleFixedTextTest(after: .milliseconds(20))
+        store.handleSystemSleepChange(sleeping: false)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(paste.requests.isEmpty)
+        #expect(store.canStart && !store.fixedTextTestArmed)
+
+        paste.blocked = true
+        paste.cancellationOutcome = .cancelledBeforeSend
+        store.armFixedTextTest()
+        store.handleGlobalShortcut()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while paste.continuation == nil && ContinuousClock.now < deadline { await Task.yield() }
+        try #require(paste.continuation != nil)
+        store.handleSystemSleepChange(sleeping: true)
+        #expect(paste.continuation == nil)
+        if paste.continuation != nil { paste.cancel() }
+        while !store.canStart && ContinuousClock.now < deadline { await Task.yield() }
+        #expect(store.status == PasteOutcome.cancelledBeforeSend.message)
+    }
+
     @Test func importingAudioNeverAutomaticallyPastes() async {
         let paste = StubPaste()
         let store = AppStore(service: QuickTranscriber(), pasteService: paste,

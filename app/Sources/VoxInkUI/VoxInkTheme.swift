@@ -42,7 +42,7 @@ struct VoxInkTheme {
     /// Attention colour; readiness uses `accent`, failures use system red.
     var caution: Color {
         scheme == .dark ? Color(red: 0.902, green: 0.690, blue: 0.333)
-            : Color(red: 0.788, green: 0.541, blue: 0.106)
+            : Color(red: 0.59, green: 0.376, blue: 0.047)
     }
     var ceramicGradient: LinearGradient {
         LinearGradient(colors: [accent.opacity(scheme == .dark ? 0.09 : 0.05), .clear],

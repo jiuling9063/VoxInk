@@ -63,7 +63,7 @@ def install(repository, revision, directory):
         actual = digest(path, "sha256" if entry.lfs else "sha1")
         if actual != expected:
             raise ValueError("Hash mismatch")
-        manifest.append({"file": entry.rfilename, "sha256": digest(path, "sha256")})
+        manifest.append({"file": entry.rfilename, "sha256": actual if entry.lfs else digest(path, "sha256")})
     names = {entry["file"] for entry in manifest}
     if not {"config.json", "tokenizer.json"}.issubset(names) or not any(n.endswith(".safetensors") for n in names):
         raise ValueError("Incomplete model")

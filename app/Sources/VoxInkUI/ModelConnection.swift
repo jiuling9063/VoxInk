@@ -65,13 +65,58 @@ public struct ModelConnection: Identifiable, Codable, Equatable, Sendable {
     }
 
     func extraBody() throws -> [String: Any] {
-        guard purpose == .polishing else { return [:] }
-        guard let data = extraBodyJSON.data(using: .utf8),
+        // Literal NULs are invalid JSON and can make Foundation infer UTF-16 or UTF-32.
+        guard let data = extraBodyJSON.data(using: .utf8), !data.contains(0),
               let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(value.keys).isDisjoint(with: ["model", "messages", "stream", "n", "tools", "tool_choice", "api_key", "authorization"]) else {
+              try Self.validateAndCountFields(value) == Self.rawFieldCount(in: data) else {
+            throw CloudServiceError.invalidParameters
+        }
+        // Both purposes persist the raw JSON, even though only polishing sends it.
+        guard purpose == .polishing else { return [:] }
+        guard Set(value.keys).isDisjoint(with: ["model", "messages", "stream", "n", "tools", "tool_choice"]) else {
             throw CloudServiceError.invalidParameters
         }
         return value
+    }
+
+    private static let credentialFields: Set<String> = [
+        "authorization", "proxyauthorization", "password", "clientsecret",
+        "secretkey", "apitoken", "authtoken", "xauthtoken", "accesstoken", "refreshtoken", "bearertoken"
+    ]
+
+    // In valid JSON each colon outside a string marks one field. Foundation merging
+    // duplicate keys (including escaped spellings) can only reduce that count.
+    private static func rawFieldCount(in data: Data) -> Int {
+        var bytes = data.makeIterator()
+        var inString = false
+        var count = 0
+        while let byte = bytes.next() {
+            switch byte {
+            case UInt8(ascii: "\\"): _ = bytes.next()
+            case UInt8(ascii: "\""): inString.toggle()
+            case UInt8(ascii: ":") where !inString: count += 1
+            default: break
+            }
+        }
+        return count
+    }
+
+    private static func validateAndCountFields(_ value: Any) throws -> Int {
+        if let fields = value as? [String: Any] {
+            var count = fields.count
+            for (key, item) in fields {
+                let name = key.lowercased().filter { $0 != "_" && $0 != "-" && !$0.isWhitespace }
+                guard !name.hasSuffix("apikey"), !name.hasSuffix("apisecret"), !credentialFields.contains(name) else {
+                    throw CloudServiceError.invalidParameters
+                }
+                count += try validateAndCountFields(item)
+            }
+            return count
+        }
+        if let items = value as? [Any] {
+            return try items.reduce(0) { try $0 + validateAndCountFields($1) }
+        }
+        return 0
     }
 }
 

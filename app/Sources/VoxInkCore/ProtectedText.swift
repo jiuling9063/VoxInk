@@ -8,13 +8,16 @@ struct ProtectedTextSegment {
 // Keep original substrings rather than replace them with collision-prone placeholder tokens.
 enum ProtectedText {
     private static let expression: NSRegularExpression? = {
+        // Only the start of a run (or the end of a previous match) can begin the next email.
+        // Retrying every suffix makes unpunctuated dictation quadratic.
+        let mailbox = #"[\p{L}\p{N}._%+\-]"#
         let arabicNumber = #"[+\-−]?(?:[0-9]{1,3}(?:\h+[0-9]{3})+|[0-9]+)(?:[.,:/%％\-][0-9]+)*"#
         let patterns = [
             #"```[\s\S]*?(?:```|\z)|~~~[\s\S]*?(?:~~~|\z)"#,
             #"`[^`\r\n]*(?:`|\z)"#,
             #"["'](?:~/|/|\.{1,2}/|[A-Za-z]:\\)[^"'\r\n]*["']"#,
             #"(?:https?://|www\.)[^\s<>\"'，。；！？、]+"#,
-            #"[\p{L}\p{N}._%+\-]+@[\p{L}\p{N}.\-]+"#,
+            #"(?:\G|(?<!\#(mailbox)))\#(mailbox)+@[\p{L}\p{N}.\-]+"#,
             #"(?:~/|/|\.{1,2}/|[A-Za-z]:\\)[^\s<>\"'，。；！？、`]+"#,
             #"[0-9]{4}\h*年\h*[0-9]{1,2}\h*月\h*[0-9]{1,2}\h*日"#,
             #"[￥¥$€£]\h*"# + arabicNumber,

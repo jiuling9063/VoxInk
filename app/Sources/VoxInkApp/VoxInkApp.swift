@@ -25,12 +25,13 @@ import VoxInkCore
     private var mainWindow: WorkspaceWindowController?
     private var updateController: SPUStandardUpdaterController?
 
-    func showMainWindow() {
+    func showMainWindow(recordingControls: Bool = false) {
         guard let store else { return }
         store.refreshPermissions()
         if mainWindow == nil {
             mainWindow = WorkspaceWindowController(store: store)
         }
+        if recordingControls { mainWindow?.showRecordingControls() }
         mainWindow?.present()
     }
 
@@ -128,9 +129,9 @@ import VoxInkCore
             Text(store.phase == .failed ? L("需要处理 · 打开语落查看") : store.transcriptionStatus)
             Button(L("打开语落")) { delegate.showMainWindow() }
             Button(store.phase == .recording ? L("停止并识别") : L("开始录音")) {
-                delegate.showMainWindow()
+                delegate.showMainWindow(recordingControls: true)
                 if store.phase == .recording { store.finishRecording() } else { store.beginRecording() }
-            }.disabled(!store.canStart && store.phase != .recording)
+            }.disabled(!store.canStartAudio && store.phase != .recording)
             Button(L("复制结果")) { store.copyResult() }.disabled(store.transcript.isEmpty || !store.canStart)
             Divider()
             if let uu = store.uuRemoteApplication {
@@ -152,7 +153,7 @@ import VoxInkCore
         }
         Settings {
             PreferencesView(store: store, loginItem: ApplicationState.loginItem,
-                showGuide: { delegate.showMainWindow() })
+                showGuide: { delegate.showMainWindow(recordingControls: true) })
         }
     }
 }

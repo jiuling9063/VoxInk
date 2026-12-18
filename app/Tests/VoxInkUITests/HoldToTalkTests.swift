@@ -7,6 +7,7 @@ import VoxInkCore
 @MainActor private final class HoldRecorder: AudioRecording {
     var isRecording = false
     var duration = 1.0
+    var lastRecordingReachedLimit = false
     var starts = 0
     var stops = 0
     var waitForPermission = false
@@ -136,6 +137,75 @@ private actor HoldTranscriber: TranscriptionService {
         try await recordAndRelease(store)
         #expect(!store.recordingLimitReached)
         #expect(paste.texts.count == 1)
+    }
+
+    @Test(arguments: ShortcutMode.allCases)
+    func stoppingAtLimitBetweenMeterTicksNeverPastes(mode: ShortcutMode) async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste()
+        let store = make(recorder, paste)
+        store.setShortcutMode(mode)
+        recorder.duration = 59.9
+        store.handleShortcutPressed()
+        try await waitUntil { store.elapsed == 59.9 }
+        if mode == .toggle { store.handleShortcutReleased() }
+        recorder.duration = 60
+        if mode == .toggle { store.handleShortcutPressed() }
+        store.handleShortcutReleased()
+        try await waitUntil { store.canStart }
+        #expect(recorder.stops == 1 && store.recordingLimitReached)
+        #expect(paste.texts.isEmpty)
+        #expect(store.canPasteAgain)
+    }
+
+    @Test func sleepDuringInferenceKeepsTextButCannotResumeAutomaticPaste() async throws {
+        let service = ControlledHoldTranscriber(), paste = HoldPaste()
+        let store = AppStore(service: service, pasteService: paste, recorder: HoldRecorder(),
+                             preferences: nil, audioCleaner: { _ in })
+        service.blocked = true
+        store.handleShortcutPressed()
+        try await waitUntil { store.phase == .recording }
+        store.handleShortcutReleased()
+        try await waitUntil { service.pending != nil }
+        store.handleSystemSleepChange(sleeping: true)
+        store.handleSystemSleepChange(sleeping: false)
+        service.pending?.resume(returning: "在本机保留。")
+        service.pending = nil
+        try await waitUntil { store.canStart }
+        #expect(store.transcript == "在本机保留。")
+        #expect(paste.texts.isEmpty)
+        service.blocked = false
+        try await recordAndRelease(store)
+        #expect(paste.texts == [service.text])
+    }
+
+    @Test func finalAudioBufferCanReachTheLimitAfterRelease() async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste()
+        let store = make(recorder, paste)
+        recorder.duration = 59.99
+        recorder.delayStop = true
+        store.handleShortcutPressed()
+        try await waitUntil { store.phase == .recording }
+        store.handleShortcutReleased()
+        try await waitUntil { recorder.pendingStop != nil }
+        recorder.lastRecordingReachedLimit = true
+        recorder.pendingStop?.resume()
+        try await waitUntil { store.canStart }
+        #expect(store.recordingLimitReached && paste.texts.isEmpty)
+        #expect(store.canPasteAgain)
+    }
+
+    @Test func cancelledGestureWithoutKeyUpDoesNotSwallowNextPress() async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste()
+        let store = make(recorder, paste)
+        store.handleShortcutPressed()
+        try await waitUntil { store.phase == .recording }
+        store.handleShortcutCancelled()
+        try await waitUntil { store.canStart }
+        #expect(store.canChangeShortcut)
+        store.handleShortcutPressed()
+        #expect(!store.canStart)
+        await store.cancel()
+        #expect(paste.texts.isEmpty)
     }
 
     @Test func microphonePermissionFailureCanRecoverOnNextHold() async throws {
@@ -272,6 +342,52 @@ private actor HoldTranscriber: TranscriptionService {
         #expect(store.phase == .ready)
         #expect(recorder.starts == 0)
         #expect(paste.texts.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func losingSelectedDeviceDuringStartupStopsLateRecording(permission: Bool) async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste(), store = make(recorder, paste)
+        let mic = InputDevice(id: "mic", name: "USB")
+        store.reconcileInputDevices([mic], default: nil)
+        store.selectDevice(mic.id)
+        recorder.waitForPermission = permission
+        recorder.delayStart = !permission
+        store.handleShortcutPressed()
+        try await waitUntil { recorder.permission != nil || recorder.pendingStart != nil }
+        store.reconcileInputDevices([], default: nil)
+        recorder.permission?.resume(returning: true)
+        recorder.pendingStart?.resume()
+        #expect(store.phase == .failed && store.recovery == .deviceDisconnected)
+        store.handleShortcutReleased()
+        recorder.waitForPermission = false
+        recorder.delayStart = false
+        try await recordAndRelease(store)
+        #expect(paste.texts.count == 1 && recorder.stops == 1)
+    }
+
+    @Test func shortPressShowsTransientFeedbackOnlyForThatAttempt() async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste(), store = make(recorder, paste)
+        recorder.duration = 0.1
+        try await recordAndRelease(store)
+        #expect(RecordingFeedbackPresentation(store: store).dismissAfter == .seconds(5))
+        recorder.duration = 1
+        try await recordAndRelease(store)
+        #expect(paste.texts.count == 1)
+        #expect(RecordingFeedbackPresentation(store: store).dismissAfter == .zero)
+    }
+
+    @Test func defaultDeviceChangeKeepsExplicitInputRecording() async throws {
+        let recorder = HoldRecorder(), paste = HoldPaste(), store = make(recorder, paste)
+        let mic = InputDevice(id: "mic", name: "USB")
+        store.reconcileInputDevices([mic], default: nil)
+        store.selectDevice(mic.id)
+        store.handleShortcutPressed()
+        try await waitUntil { store.phase == .recording }
+        store.reconcileInputDevices([mic], default: mic)
+        #expect(store.phase == .recording)
+        store.handleShortcutReleased()
+        try await waitUntil { store.canStart }
+        #expect(paste.texts.count == 1)
     }
 
     @Test func sleepWhileWaitingForPermissionCannotStartRecordingOnWake() async throws {

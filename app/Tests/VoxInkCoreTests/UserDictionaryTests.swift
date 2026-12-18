@@ -28,6 +28,24 @@ import Testing
         let rules = [("voice", "声音"), ("voice ink", "语落"), ("语落", "别名")]
         #expect(try process("voice ink and voice", rules) == "语落 and 声音")
     }
+    @Test func simplifiedMandarinMatchesPreviewWithoutCascading() throws {
+        let rules = try UserDictionaryRules(entries: [
+            .init(source: "alpha", replacement: "beta"),
+            .init(source: "beta", replacement: "gamma")
+        ])
+        let raw = "alpha beta Alpha `alpha` alpha.dev alpha(1)"
+        let preview = LanguageTextProcessor.process(raw, language: .automatic, output: .original, dictionary: rules).text
+        #expect(preview == "beta gamma Alpha `alpha` alpha.dev alpha(1)")
+        #expect(LanguageTextProcessor.process(raw, language: .mandarin, output: .simplified, dictionary: rules).text == preview)
+    }
+    @Test func simplifiedMandarinCorrectsPhrasesAfterScriptConversion() throws {
+        let rules = try UserDictionaryRules(entries: [
+            .init(source: "软件", replacement: "程式"),
+            .init(source: "Swift 软件", replacement: "進階程式")
+        ])
+        let result = LanguageTextProcessor.process("軟體，Swift 軟體。", language: .mandarin, output: .simplified, dictionary: rules)
+        #expect(result.text == "程式，進階程式。")
+    }
     @Test func protectsNumbersPathsCodeAndOriginalFormatting() throws {
         let raw = "雨落 123.45 ¥  20.00 /雨落 `雨落` https://雨落.example user@雨落.公司\n```\n雨落  123;;\n```"
         let actual = try process(raw, [("雨落", "语落")])

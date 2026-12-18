@@ -52,6 +52,7 @@ public struct PasteTarget: Sendable, Equatable {
     public let bundleID: String
     public let name: String
     var weChatWindowToken: UUID?
+    var remoteWindowToken: UUID?
     public let remoteDeviceName: String?
     public let remoteUsesControl: Bool?
 
@@ -128,9 +129,15 @@ enum FocusedFieldSafety: Equatable {
     }
 }
 
+struct RemotePasteWindow {
+    let token: UUID?
+    let deviceName: String?
+}
+
 @MainActor
 protocol PasteEnvironment: AnyObject {
     func captureTarget() -> PasteTarget?
+    func remoteWindow(for target: PasteTarget, candidates: [String]) -> RemotePasteWindow?
     func remoteDeviceName(for target: PasteTarget, candidates: [String]) -> String?
     var accessibilityGranted: Bool { get }
     func requestAccessibility() -> Bool
@@ -142,13 +149,17 @@ protocol PasteEnvironment: AnyObject {
     func currentPasteboardChangeCount() -> Int
     func restorePasteboard(_ snapshot: PasteboardSnapshot, expectedChangeCount: Int) -> PasteboardRestoreResult
     func areCommandModifiersReleased() -> Bool
-    func postPaste(to target: PasteTarget, usingControl: Bool) -> Bool
+    func postPaste(to target: PasteTarget, usingControl: Bool, expectedChangeCount: Int) -> Bool
     func performApplicationPaste(to target: PasteTarget, expectedChangeCount: Int) -> Bool
     func delay(for duration: Duration) async
     func delayIgnoringCancellation(for duration: Duration) async
 }
 
 extension PasteEnvironment {
+    func remoteWindow(for target: PasteTarget, candidates: [String]) -> RemotePasteWindow? {
+        RemotePasteWindow(token: nil, deviceName: remoteDeviceName(for: target, candidates: candidates))
+    }
+
     func remoteDeviceName(for target: PasteTarget, candidates: [String]) -> String? { nil }
 }
 
@@ -234,15 +245,19 @@ public final class PasteCoordinator {
         guard let target = environment.captureTarget() else { return nil }
         let profile = remoteApplications.first { $0.bundleID == target.bundleID }
         guard profile != nil || (legacyRemoteEnabled && target.bundleID == "com.netease.uuremote") else { return target }
-        let device = environment.remoteDeviceName(for: target, candidates: Array(remoteDevices.keys))
+        let window = environment.remoteWindow(for: target, candidates: Array(remoteDevices.keys))
+        let device = window?.deviceName
         let name = device.map { "\(target.name) · \($0)" } ?? target.name
-        return PasteTarget(pid: target.pid, bundleID: target.bundleID, name: name,
-                           remoteDeviceName: device, remoteUsesControl: device.flatMap { remoteDevices[$0] } ?? profile?.usesControl ?? uuWindowsPaste)
+        var remote = PasteTarget(pid: target.pid, bundleID: target.bundleID, name: name,
+                                 remoteDeviceName: device, remoteUsesControl: device.flatMap { remoteDevices[$0] } ?? profile?.usesControl ?? uuWindowsPaste)
+        remote.remoteWindowToken = window?.token
+        return remote
     }
 
-    private func remoteTargetMatches(_ target: PasteTarget) -> Bool {
-        guard let device = target.remoteDeviceName else { return true }
-        return environment.remoteDeviceName(for: target, candidates: Array(remoteDevices.keys)) == device
+    private func remoteTargetMatches(_ target: PasteTarget, isRemote: Bool) -> Bool {
+        guard isRemote || target.remoteDeviceName != nil else { return true }
+        guard let window = environment.remoteWindow(for: target, candidates: Array(remoteDevices.keys)) else { return false }
+        return window.token == target.remoteWindowToken && window.deviceName == target.remoteDeviceName
     }
 
     public var accessibilityGranted: Bool {
@@ -291,7 +306,9 @@ public final class PasteCoordinator {
               await environment.activateAndConfirm(target, timeout: .milliseconds(600)) else {
             return .failed(L("无法确认粘贴目标"))
         }
-        guard remoteTargetMatches(target) else { return .failed(L("远程设备已切换或无法识别，请回到原设备重试")) }
+        let isRemote = (legacyRemoteEnabled && target.bundleID == "com.netease.uuremote") || target.remoteUsesControl != nil
+            || remoteApplications.contains(where: { $0.bundleID == target.bundleID })
+        guard remoteTargetMatches(target, isRemote: isRemote) else { return .failed(L("远程设备已切换或无法识别，请回到原设备重试")) }
         if let failure = environment.focusedFieldSafety(for: target).failure {
             return failure
         }
@@ -306,8 +323,12 @@ public final class PasteCoordinator {
             return .failed(L("无法完整读取剪贴板"))
         }
 
-        let isRemote = (legacyRemoteEnabled && target.bundleID == "com.netease.uuremote") || target.remoteUsesControl != nil
-            || remoteApplications.contains(where: { $0.bundleID == target.bundleID })
+        guard remoteTargetMatches(target, isRemote: isRemote) else {
+            return .failed(L("远程设备已切换或无法识别，请回到原设备重试"))
+        }
+        if isRemote, let failure = environment.focusedFieldSafety(for: target).failure {
+            return failure
+        }
         let ownedChangeCount: Int
         do {
             guard environment.currentPasteboardChangeCount() == snapshot.changeCount else {
@@ -354,21 +375,24 @@ public final class PasteCoordinator {
         guard environment.accessibilityGranted else {
             return failBeforeSend(.failed(L("辅助功能权限已失效")), snapshot: snapshot, ownedChangeCount: ownedChangeCount)
         }
-        guard environment.currentPasteboardChangeCount() == ownedChangeCount else {
-            return .failed(L("剪贴板已被其他操作修改"))
-        }
         guard !cancellationRequested else {
             return cleanupBeforeSend(snapshot: snapshot, ownedChangeCount: ownedChangeCount)
         }
-        guard remoteTargetMatches(target) else {
+        guard remoteTargetMatches(target, isRemote: isRemote) else {
             return failBeforeSend(.failed(L("远程设备已切换或无法识别，请回到原设备重试")), snapshot: snapshot, ownedChangeCount: ownedChangeCount)
+        }
+        guard environment.currentPasteboardChangeCount() == ownedChangeCount else {
+            return .failed(L("剪贴板已被其他操作修改"))
         }
         if finalField == .applicationPasteCommand {
             guard !isRemote, environment.performApplicationPaste(to: target, expectedChangeCount: ownedChangeCount) else {
                 return failBeforeSend(.fieldUnavailable, snapshot: snapshot, ownedChangeCount: ownedChangeCount)
             }
         } else {
-            guard environment.postPaste(to: target, usingControl: isRemote && (target.remoteUsesControl ?? remoteApplications.first(where: { $0.bundleID == target.bundleID })?.usesControl ?? (target.bundleID == "com.netease.uuremote" && uuWindowsPaste))) else {
+            let usingControl = isRemote && (target.remoteUsesControl
+                ?? remoteApplications.first(where: { $0.bundleID == target.bundleID })?.usesControl
+                ?? (target.bundleID == "com.netease.uuremote" && uuWindowsPaste))
+            guard environment.postPaste(to: target, usingControl: usingControl, expectedChangeCount: ownedChangeCount) else {
                 return failBeforeSend(.failed(L("无法发送粘贴按键")), snapshot: snapshot, ownedChangeCount: ownedChangeCount)
             }
         }
@@ -423,6 +447,7 @@ public final class PasteCoordinator {
 final class AppKitPasteEnvironment: PasteEnvironment {
     private enum ClipboardError: Error { case changedDuringRead, unreadableType }
     private var weChatCommand: WeChatPasteCommand?
+    private var lastRemoteWindow: (element: AXUIElement, titleHash: Int?, token: UUID)?
     private let pasteboard: any PasteboardAccess
 
     init(pasteboard: any PasteboardAccess = SystemPasteboardAccess()) {
@@ -449,7 +474,10 @@ final class AppKitPasteEnvironment: PasteEnvironment {
     }
 
     func remoteDeviceName(for target: PasteTarget, candidates: [String]) -> String? {
-        guard !candidates.isEmpty else { return nil }
+        remoteWindow(for: target, candidates: candidates)?.deviceName
+    }
+
+    func remoteWindow(for target: PasteTarget, candidates: [String]) -> RemotePasteWindow? {
         let application = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(application, 0.05)
         var value: CFTypeRef?
@@ -458,10 +486,20 @@ final class AppKitPasteEnvironment: PasteEnvironment {
         let window = unsafeDowncast(value, to: AXUIElement.self)
         // Never walk remote content on the shortcut path. Device overrides require a window title match.
         AXUIElementSetMessagingTimeout(window, 0.05)
-        var title: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &title) == .success,
-              let title = title as? String else { return nil }
-        return RemoteDeviceProfiles.match(labels: [title], candidates: candidates)
+        var rawTitle: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &rawTitle)
+        let title = rawTitle as? String
+        guard (result == .success && title != nil) || result == .attributeUnsupported || result == .noValue else { return nil }
+
+        // Distinguish same-titled windows and clients that reuse one window across sessions.
+        let token: UUID
+        if let previous = lastRemoteWindow, CFEqual(previous.element, window), previous.titleHash == title?.hashValue {
+            token = previous.token
+        } else {
+            token = UUID()
+            lastRemoteWindow = (window, title?.hashValue, token)
+        }
+        return RemotePasteWindow(token: token, deviceName: title.flatMap { RemoteDeviceProfiles.match(labels: [$0], candidates: candidates) })
     }
 
     var accessibilityGranted: Bool { AXIsProcessTrusted() }
@@ -490,8 +528,8 @@ final class AppKitPasteEnvironment: PasteEnvironment {
     }
 
     func focusedFieldSafety(for target: PasteTarget) -> FocusedFieldSafety {
+        if IsSecureEventInputEnabled() { return .secure }
         if target.weChatWindowToken != nil {
-            if IsSecureEventInputEnabled() { return .secure }
             guard weChatCommand?.matches(target) == true else { return .unavailable }
         }
         let system = AXUIElementCreateSystemWide()
@@ -508,8 +546,7 @@ final class AppKitPasteEnvironment: PasteEnvironment {
             guard appResult == .success,
                   let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return .unavailable }
             let element = unsafeDowncast(focused, to: AXUIElement.self)
-            var pid: pid_t = 0
-            guard AXUIElementGetPid(element, &pid) == .success, pid == target.pid else { return .unavailable }
+            guard Self.ownerPID(of: element) == target.pid else { return .unavailable }
             var role: CFTypeRef?
             AXUIElementSetMessagingTimeout(element, 0.1)
             guard AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .success else { return .unavailable }
@@ -517,7 +554,20 @@ final class AppKitPasteEnvironment: PasteEnvironment {
         }
         guard result == .success else { return Self.classifyFieldQueryFailure(result) }
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return .unavailable }
-        return subroleSafety(unsafeDowncast(focused, to: AXUIElement.self))
+        let element = unsafeDowncast(focused, to: AXUIElement.self)
+        return Self.systemScopedSafety(for: target, focusedPID: Self.ownerPID(of: element)) { subroleSafety(element) }
+    }
+
+    private static func ownerPID(of element: AXUIElement) -> pid_t? {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success ? pid : nil
+    }
+
+    static func systemScopedSafety(
+        for target: PasteTarget, focusedPID: pid_t?, subrole: () -> FocusedFieldSafety
+    ) -> FocusedFieldSafety {
+        guard focusedPID == target.pid else { return .unavailable }
+        return subrole()
     }
 
     private func subroleSafety(_ element: AXUIElement) -> FocusedFieldSafety {
@@ -625,9 +675,19 @@ final class AppKitPasteEnvironment: PasteEnvironment {
         weChatCommand?.perform(for: target, whileOwningClipboard: { pasteboard.changeCount == expectedChangeCount }) == true
     }
 
-    func postPaste(to target: PasteTarget, usingControl: Bool) -> Bool {
+    func postPaste(to target: PasteTarget, usingControl: Bool, expectedChangeCount: Int) -> Bool {
         guard let events = Self.pasteEvents(usingControl: usingControl) else { return false }
-        for event in events { event.post(tap: .cghidEventTap) }
+        return Self.dispatchPaste(events, frontmost: matchesFrontmost(target), secureInput: IsSecureEventInputEnabled(),
+                                  ownsClipboard: pasteboard.changeCount == expectedChangeCount) {
+            $0.post(tap: .cghidEventTap)
+        }
+    }
+
+    static func dispatchPaste(
+        _ events: [CGEvent], frontmost: Bool, secureInput: Bool, ownsClipboard: Bool, post: (CGEvent) -> Void
+    ) -> Bool {
+        guard frontmost, !secureInput, ownsClipboard else { return false }
+        for event in events { post(event) }
         return true
     }
 

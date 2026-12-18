@@ -3,6 +3,17 @@ import Testing
 @testable import VoxInkUI
 
 @MainActor struct WorkspaceWindowTests {
+    @Test func menuRecordingAlwaysOpensWorkbenchWithoutSkippingSetup() throws {
+        _ = NSApplication.shared
+        let store = AppStore(preferences: nil)
+        let controller = WorkspaceWindowController(store: store, restoresFrame: false)
+        defer { controller.close() }
+        controller.openRoute("statistics")
+        controller.showRecordingControls()
+        #expect(controller.navigation.page == .input)
+        #expect(store.isShowingSetup)
+    }
+
     @Test func oldStatisticsRouteOpensHistorySegment() {
         let navigation = WorkspaceNavigation()
         navigation.open("statistics")

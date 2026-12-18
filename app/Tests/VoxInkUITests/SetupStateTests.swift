@@ -12,6 +12,13 @@ private actor SetupTranscriber: TranscriptionService {
     func cancel() async {}
 }
 
+@MainActor private final class PendingSetupDownload: TranscriptionService {
+    var pending: CheckedContinuation<Void, Never>?
+    func prepare() async throws { await withCheckedContinuation { pending = $0 } }
+    func transcribe(url: URL) async throws -> String { "测试文字" }
+    func cancel() async {}
+}
+
 @MainActor private final class SetupPaste: PasteService {
     var accessibilityGranted = false
     var outcome: PasteOutcome = .failed("目标已关闭")
@@ -40,6 +47,95 @@ private actor SetupTranscriber: TranscriptionService {
         #expect(SetupProgress().usage == .local)
     }
 
+    @Test func cancellingSetupDownloadLeavesFixedTextDeliveryAlone() async throws {
+        let paste = SetupPaste()
+        paste.accessibilityGranted = true
+        paste.outcome = .sent
+        let store = AppStore(service: SetupTranscriber(), pasteService: paste, preferences: nil, microphoneStatus: { .authorized })
+        store.refreshPermissions()
+        store.configureShortcutRegistration { _ in true }
+        store.chooseSetupUsage(.local)
+        store.prepareAndAdvanceSetup()
+        let id = try #require(store.modelPreparationID)
+        store.startSetupTextTest()
+        store.handleGlobalShortcut()
+        try #require(store.phase == .pasting)
+        await store.cancelModelPreparation(id)
+        try await waitUntil { store.canStart && !store.transcriptionPreparing }
+        #expect(store.modelState == .needsDownload && store.canEditModelServices)
+        #expect(store.setupTrialCanConfirm)
+        #expect(store.modelPreparationID == nil)
+        store.scheduleFixedTextTest(after: .seconds(30))
+        await store.cancelModelPreparation(id)
+        #expect(store.phase == .loading)
+        await store.cancel()
+    }
+
+    @Test(arguments: [false, true])
+    func testCopyReportsOutcomeWithoutConfirmingSpeech(succeeds: Bool) {
+        let store = AppStore(service: SetupTranscriber(), preferences: nil, clipboardWriter: { _ in succeeds })
+        store.copySetupTestText()
+        #expect(store.setupCopySucceeded == succeeds)
+        #expect(!store.setupTrialCanConfirm)
+        store.warmUp()
+        #expect(store.setupCopySucceeded == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func failedCopyRemainsVisibleWhenDownloadEnds(cancel: Bool) async throws {
+        let paste = SetupPaste()
+        paste.accessibilityGranted = true
+        let store = AppStore(service: SetupTranscriber(), pasteService: paste, preferences: nil,
+                             microphoneStatus: { .authorized }, clipboardWriter: { _ in false })
+        store.refreshPermissions()
+        store.configureShortcutRegistration { _ in true }
+        store.chooseSetupUsage(.local)
+        store.prepareAndAdvanceSetup()
+        let token = try #require(store.modelPreparationID)
+        store.copySetupTestText()
+        if cancel { await store.cancelModelPreparation(token) }
+        try await waitUntil { !store.transcriptionPreparing }
+        #expect(store.setupCopySucceeded == false)
+    }
+
+    @Test(arguments: [false, true])
+    func finishingDownloadPreservesTrialFailure(cancel: Bool) async throws {
+        let paste = SetupPaste(), download = PendingSetupDownload()
+        paste.accessibilityGranted = true
+        let store = AppStore(service: download, pasteService: paste, preferences: nil, microphoneStatus: { .authorized })
+        store.refreshPermissions()
+        store.configureShortcutRegistration { _ in true }
+        store.chooseSetupUsage(.local)
+        store.prepareAndAdvanceSetup()
+        let token = try #require(store.modelPreparationID)
+        store.startSetupTextTest()
+        store.handleGlobalShortcut()
+        try await waitUntil { store.phase == .failed && download.pending != nil }
+        let failure = store.status
+        download.pending?.resume()
+        if cancel { await store.cancelModelPreparation(token) }
+        try await waitUntil { !store.transcriptionPreparing }
+        #expect(store.modelState == (cancel ? .needsDownload : .ready))
+        #expect(store.phase == .failed && store.recovery == .checkTarget)
+        #expect(store.status == failure)
+    }
+
+    @Test(arguments: [false, true])
+    func copyingOtherTextClearsFixedTextReceipt(history: Bool) async throws {
+        var clipboard = ""
+        let store = AppStore(service: SetupTranscriber(), preferences: nil, audioCleaner: { _ in },
+                             clipboardWriter: { clipboard = $0; return true })
+        await store.transcribePrepared(URL(fileURLWithPath: "/fixture.wav"))
+        store.copySetupTestText()
+        try #require(store.setupCopySucceeded == true)
+        if history {
+            let entry = try #require(store.sessionHistory.first)
+            #expect(store.copyHistory(entry))
+        } else { store.copyResult() }
+        #expect(clipboard == store.transcript)
+        #expect(store.setupCopySucceeded == nil)
+    }
+
     @Test func downloadsWhileUserCanTestDelivery() async throws {
         let paste = SetupPaste()
         paste.accessibilityGranted = true
@@ -51,13 +147,32 @@ private actor SetupTranscriber: TranscriptionService {
         #expect(store.setupProgress.step == .preparation && store.canStartSetupDownload)
         store.prepareAndAdvanceSetup()
         #expect(store.setupProgress.step == .trial && store.transcriptionPreparing)
+        #expect(!store.canStartAudio && store.canStart)
         #expect(!store.canCompleteSetup)
         store.startSetupTextTest()
         #expect(store.fixedTextTestArmed)
         store.handleGlobalShortcut()
         try await waitUntil { store.canStart && store.transcriptionReady }
+        #expect(store.canStartAudio)
         store.confirmSetupTrial(true)
         #expect(store.setupProgress.textConfirmed && !store.canCompleteSetup)
+    }
+
+    @Test(arguments: [true, false])
+    func leavingSetupDuringFailedDownloadOffersRetryInWorkbench(failureFirst: Bool) async throws {
+        let paste = SetupPaste()
+        paste.accessibilityGranted = true
+        let store = AppStore(service: SetupTranscriber(fails: true), pasteService: paste, preferences: nil,
+                             microphoneStatus: { .authorized })
+        store.refreshPermissions()
+        store.configureShortcutRegistration { _ in true }
+        store.chooseSetupUsage(.local)
+        store.prepareAndAdvanceSetup()
+        if failureFirst { try await waitUntil { !store.transcriptionPreparing } }
+        store.leaveSetupTrial()
+        #expect(!store.isShowingSetup && store.canStartAudio == failureFirst)
+        try await waitUntil { !store.transcriptionPreparing }
+        #expect(store.recovery == .installModel && store.canStartAudio)
     }
 
     private func waitUntil(_ predicate: () -> Bool) async throws {

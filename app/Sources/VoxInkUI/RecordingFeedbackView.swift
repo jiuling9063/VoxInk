@@ -12,6 +12,7 @@ public struct RecordingFeedbackPresentation {
     /// The 60-second limit stopped this recording; the result stays in 语落 instead of being written.
     public let limitReached: Bool
     public let recovery: RecoveryAction?
+    private(set) var inputNotice: String?
 
     public init(phase: AppStore.Phase, status: String, target: String, elapsed: TimeInterval = 0,
                 level: Float = 0, cancellationAvailable: Bool = false, isPolishing: Bool = false,
@@ -27,6 +28,7 @@ public struct RecordingFeedbackPresentation {
                   elapsed: store.elapsed, level: store.level,
                   cancellationAvailable: store.cancellationShortcutAvailable, isPolishing: store.isPolishing,
                   limitReached: store.recordingLimitReached, recovery: store.recovery)
+        if phase == .ready { inputNotice = store.inputNotice }
     }
 
     var phaseTitle: String {
@@ -49,7 +51,7 @@ public struct RecordingFeedbackPresentation {
     var dismissAfter: Duration? {
         if busy { return nil }
         if phase == .failed { return .seconds(8) }
-        return showsLimitNotice ? .seconds(5) : .zero
+        return showsLimitNotice || inputNotice != nil ? .seconds(5) : .zero
     }
     /// After the limit the HUD stays long enough to say the text was kept, not written.
     var showsLimitNotice: Bool { phase == .ready && limitReached }
@@ -130,6 +132,10 @@ public struct RecordingFeedbackView: View {
                             .accessibilityLabel(L("剩余 \(left) 秒"))
                     }
                 }
+            } else if let notice = presentation.inputNotice {
+                Label(notice, systemImage: "mic.slash")
+                    .font(.caption.weight(.semibold)).foregroundStyle(Self.caution)
+                    .lineLimit(1).minimumScaleFactor(0.8).padding(.horizontal, 12)
             } else if presentation.showsLimitNotice {
                 Text(L("已到 60 秒 · 未写入"))
                     .font(.caption.weight(.semibold)).foregroundStyle(Self.caution)

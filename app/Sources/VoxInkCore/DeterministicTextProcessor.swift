@@ -62,7 +62,10 @@ import Foundation
         var pending = ""
         func flush() {
             for segment in dictionary.replacing(pending) {
-                if segment.isProtected { result.append(Unit(text: segment.text, protected: true)); continue }
+                if segment.isProtected {
+                    result.append(Unit(text: segment.text, protected: true, isDictionaryReplacement: true))
+                    continue
+                }
                 for part in ProtectedText.segments(in: segment.text) ?? [.init(text: segment.text, isProtected: true)] {
                     if part.isProtected { result.append(Unit(text: part.text, protected: true)) }
                     else { result.append(contentsOf: part.text.map { Unit(text: String($0), protected: false) }) }
@@ -71,6 +74,7 @@ import Foundation
             pending = ""
         }
         for (index, unit) in units.enumerated() {
+            if unit.isDictionaryReplacement { flush(); result.append(unit); continue }
             let previous = index > 0 ? units[index - 1].text : ""
             let next = index + 1 < units.count ? units[index + 1].text : ""
             let followsDot = previous == "." && index >= 2 && units[index - 2].text.rangeOfCharacter(from: .alphanumerics) != nil
@@ -86,6 +90,7 @@ import Foundation
     private struct Unit {
         let text: String
         let protected: Bool
+        var isDictionaryReplacement = false
         var horizontalSpace: Bool { !protected && text != "\n" && text.unicodeScalars.allSatisfy { CharacterSet.whitespaces.contains($0) } }
         var newline: Bool { !protected && text == "\n" }
         var han: Bool {

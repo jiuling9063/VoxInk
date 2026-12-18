@@ -24,6 +24,7 @@ import VoxInkCore
         #expect(store.phase == .ready)
         #expect(store.transcript == "保留上一次结果。")
         #expect(store.status.contains("没有检测到有效音频"))
+        #expect(RecordingFeedbackPresentation(store: store).dismissAfter == .seconds(5))
     }
 
     private func audio(seconds: Int, lastSample: Float = 0) throws -> URL {

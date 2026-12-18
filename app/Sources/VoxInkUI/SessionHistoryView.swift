@@ -4,7 +4,17 @@ import SwiftUI
 struct SessionTranscript: Identifiable {
     let id = UUID()
     let text: String
+    let original: String?
     let date: Date
+    var audioID: UUID?
+
+    init(text: String, original: String, date: Date) {
+        self.text = text
+        self.original = original == text ? nil : original
+        self.date = date
+    }
+
+    func displayedText(original: Bool) -> String { original ? self.original ?? text : text }
 }
 
 struct SessionHistoryView: View {
@@ -12,13 +22,12 @@ struct SessionHistoryView: View {
     private var theme: VoxInkTheme { VoxInkTheme(scheme: scheme) }
     @ObservedObject var store: AppStore
     @Binding var statistics: Bool
-    @State private var copyStatus = ""
-    @State private var copiedID: UUID?
+    @State private var confirmingClear = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             WorkspaceHeading(title: statistics ? L("使用统计") : L("转录历史"),
-                             subtitle: statistics ? L("查看本次使用的识别次数与文字量。") : L("说过的话，随时拾起。"))
+                             subtitle: L("仅本次启动可见，退出后清除。"))
                 .padding(.bottom, 4)
             Picker(L("历史"), selection: $statistics) {
                 Text(L("记录")).tag(false)
@@ -45,62 +54,37 @@ struct SessionHistoryView: View {
                 }.frame(maxWidth: .infinity, minHeight: 270).writingSurface()
             } else {
                 HStack(spacing: 6) {
-                    Text(L("\(store.sessionHistory.count) 条转录")).font(.caption.weight(.medium))
+                    Text(store.sessionHistory.count == 1 ? L("1 条转录") : L("\(store.sessionHistory.count) 条转录"))
+                        .font(.callout.weight(.medium))
                     Text("·").foregroundStyle(.tertiary)
-                    Text(verbatim: "\(store.sessionHistory.reduce(0) { $0 + $1.text.count }.formatted()) \(L("字符"))")
-                        .font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: store.sessionCharacterCount == 1 ? L("1 字符") : "\(store.sessionCharacterCount.formatted()) \(L("字符"))")
+                        .font(.callout).foregroundStyle(.secondary)
                     Spacer()
+                    Button(L("清空历史…"), systemImage: "trash") { confirmingClear = true }
+                        .buttonStyle(.plain).foregroundStyle(.secondary).font(.callout)
+                        .disabled(!store.canStart)
                 }
-                LazyVStack(spacing: 0) {
+                LazyVStack(spacing: 12) {
                     ForEach(store.sessionHistory) { entry in
-                        if entry.id != store.sessionHistory.first?.id { Divider().padding(.horizontal, 20) }
-                        ViewThatFits(in: .horizontal) {
-                            HStack(alignment: .top, spacing: 22) {
-                                timestamp(entry).frame(width: 84, alignment: .leading)
-                                historyText(entry).frame(minWidth: 200, idealWidth: 400, maxWidth: .infinity)
-                                copyButton(entry)
-                            }
-                            VStack(alignment: .leading, spacing: 12) {
-                                HStack { timestamp(entry); Spacer(); copyButton(entry) }
-                                historyText(entry)
-                            }
-                        }.padding(20)
+                        HistoryEntryView(entry: entry, canCopy: store.canStart) { original in
+                            store.copyHistory(entry, original: original)
+                        }
                     }
-                }.writingSurface()
+                }
             }
-            Label(L("仅统计本次启动期间的结果，退出 App 后清除。"), systemImage: "lock.shield")
-                .font(.caption).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: store.sessionHistory.first?.id) { confirmingClear = false }
+        .alert(L("清空转录历史？"), isPresented: $confirmingClear) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("清空历史"), role: .destructive) { store.clearSessionHistory() }
+        } message: {
+            Text(L("将清除本次启动的历史和统计。工作台当前结果和未完成录音会保留。"))
+        }
     }
 
     @ViewBuilder private var metrics: some View {
         metric(L("成功识别"), value: store.sessionHistory.count, unit: L("次"), icon: "waveform")
-        metric(L("识别字符"), value: store.sessionHistory.reduce(0) { $0 + $1.text.count }, unit: L("字符"), icon: "textformat.abc")
-    }
-
-    private func timestamp(_ entry: SessionTranscript) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(entry.date.formatted(date: .omitted, time: .shortened))
-                .font(.system(size: 13, weight: .medium, design: .monospaced)).foregroundStyle(theme.accent)
-            Text(entry.date.formatted(date: .abbreviated, time: .omitted))
-                .font(.caption).foregroundStyle(.secondary)
-        }
-    }
-
-    private func historyText(_ entry: SessionTranscript) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(entry.text).font(.transcriptBody(size: 14)).lineSpacing(6).textSelection(.enabled)
-            if copiedID == entry.id { Text(copyStatus).font(.caption).foregroundStyle(.secondary) }
-        }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func copyButton(_ entry: SessionTranscript) -> some View {
-        Button {
-            copiedID = entry.id
-            copyStatus = store.copyHistory(entry) ? L("已复制") : L("复制失败，请重试")
-        } label: { Image(systemName: "doc.on.doc") }
-            .accessibilityLabel(L("复制 \(entry.date.formatted(date: .omitted, time: .shortened)) 的转录"))
-            .help(L("复制")).disabled(!store.canStart)
+        metric(L("识别字符"), value: store.sessionCharacterCount, unit: L("字符"), icon: "textformat.abc")
     }
 
     private func metric(_ title: String, value: Int, unit: String, icon: String) -> some View {
@@ -109,8 +93,78 @@ struct SessionHistoryView: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(value.formatted()).font(.system(size: 52, weight: .semibold, design: .rounded)).monospacedDigit()
                     .lineLimit(1).minimumScaleFactor(0.5)
-                Text(unit).font(.caption).foregroundStyle(.secondary)
+                if Localization.language != .english {
+                    Text(unit).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }.frame(minWidth: 180, maxWidth: .infinity, alignment: .leading).padding(24).writingSurface()
+    }
+}
+
+private struct HistoryEntryView: View {
+    let entry: SessionTranscript
+    let canCopy: Bool
+    let copy: (Bool) -> Bool
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var original = false
+    @State private var expanded = false
+    @State private var copied: Bool?
+
+    var body: some View {
+        let theme = VoxInkTheme(scheme: scheme)
+        let text = entry.displayedText(original: original)
+        let long = text.prefix(141).count > 140 || text.lazy.filter(\.isNewline).prefix(5).count == 5
+        VStack(alignment: .leading, spacing: 14) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { timestamp; Spacer(); versions; copyButton }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack { timestamp; Spacer(); copyButton }
+                    versions
+                }
+            }
+            if let copied {
+                Label(copied ? L("已复制") : L("复制失败，请重试"), systemImage: copied ? "checkmark" : "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(copied ? theme.accent : theme.caution)
+            }
+            Text(verbatim: text).font(.transcriptBody(size: 15)).lineSpacing(6)
+                .lineLimit(long && !expanded ? 4 : nil).textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if long {
+                Button(expanded ? L("收起") : L("展开全文"), systemImage: expanded ? "chevron.up" : "chevron.down") {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { expanded.toggle() }
+                }.buttonStyle(.plain).font(.callout.weight(.medium)).foregroundStyle(theme.accent)
+            }
+        }
+        .padding(20).writingSurface()
+        .onChange(of: original) { copied = nil }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            copied = nil
+        }
+    }
+
+    private var timestamp: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(entry.date.formatted(date: .omitted, time: .shortened))
+                .font(.system(size: 14, weight: .medium, design: .monospaced)).foregroundStyle(VoxInkTheme(scheme: scheme).accent)
+            Text(entry.date.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
+        }.fixedSize()
+    }
+
+    @ViewBuilder private var versions: some View {
+        if entry.original != nil {
+            Picker(L("转录历史"), selection: $original) {
+                Text(L("整理结果")).tag(false)
+                Text(L("原文")).tag(true)
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+        }
+    }
+
+    private var copyButton: some View {
+        Button { copied = copy(original) } label: { Image(systemName: "doc.on.doc") }
+            .accessibilityLabel(L("复制 \(entry.date.formatted(date: .omitted, time: .shortened)) 的转录"))
+            .help(L("复制")).disabled(!canCopy)
     }
 }

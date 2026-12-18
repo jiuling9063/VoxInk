@@ -8,10 +8,35 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from download_polish_model import allowed_model_file, checked_path, install
+from download_polish_model import allowed_model_file, checked_path, digest, install
 
 
 class PolishDownloadTests(unittest.TestCase):
+    def test_verifies_new_weights_once_and_keeps_sha256_for_git_blobs(self):
+        revision = "d" * 40
+        payload = {"config.json": b"{}", "tokenizer.json": b"[]", "model.safetensors": b"weights"}
+        entries = []
+        for name, data in payload.items():
+            sha256 = hashlib.sha256(data).hexdigest()
+            entries.append(SimpleNamespace(
+                rfilename=name, size=len(data),
+                lfs=SimpleNamespace(sha256=sha256) if name.endswith(".safetensors") else None,
+                blob_id=hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()))
+        api = SimpleNamespace(model_info=lambda *args, **kwargs: SimpleNamespace(sha=revision, siblings=entries))
+
+        def download(*args, local_dir, **kwargs):
+            for name, data in payload.items():
+                (local_dir / name).write_bytes(data)
+
+        fake = SimpleNamespace(HfApi=lambda: api, snapshot_download=download)
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"huggingface_hub": fake}):
+            root = Path(folder)
+            with patch("download_polish_model.digest", wraps=digest) as hashed:
+                install("test/model", revision, root)
+            manifest = json.loads((root / "verified.json").read_text())
+            self.assertEqual(manifest, [{"file": n, "sha256": hashlib.sha256(d).hexdigest()} for n, d in payload.items()])
+            self.assertEqual([args[1] for args, _ in hashed.call_args_list if args[0].suffix == ".safetensors"], ["sha256"])
+
     def test_rejects_escaping_paths(self):
         with tempfile.TemporaryDirectory() as folder:
             for name in ("../outside", "/outside"):

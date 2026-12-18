@@ -35,10 +35,16 @@ private final class FakePasteEnvironment: PasteEnvironment {
     var onSnapshot: (() -> Void)?
 
     var capturedTarget: PasteTarget?
+    var currentWindow: UUID?
     var currentDevice: String?
+    var onDeviceQuery: (() -> Void)?
     func captureTarget() -> PasteTarget? { capturedTarget }
+    func remoteWindow(for target: PasteTarget, candidates: [String]) -> RemotePasteWindow? {
+        RemotePasteWindow(token: currentWindow, deviceName: remoteDeviceName(for: target, candidates: candidates))
+    }
     func remoteDeviceName(for target: PasteTarget, candidates: [String]) -> String? {
-        currentDevice.flatMap { candidates.contains($0) ? $0 : nil }
+        onDeviceQuery?()
+        return currentDevice.flatMap { candidates.contains($0) ? $0 : nil }
     }
     var accessibilityGranted: Bool { accessibility }
     func requestAccessibility() -> Bool { accessibility }
@@ -79,7 +85,8 @@ private final class FakePasteEnvironment: PasteEnvironment {
         applicationPasteCount += 1
         return true
     }
-    func postPaste(to target: PasteTarget, usingControl: Bool) -> Bool {
+    func postPaste(to target: PasteTarget, usingControl: Bool, expectedChangeCount: Int) -> Bool {
+        #expect(expectedChangeCount == changeCount)
         postedPasteCount += 1
         postedTarget = target
         postedUsingControl = usingControl
@@ -186,6 +193,21 @@ private struct FakeError: Error {}
     #expect(AppKitPasteEnvironment.classifyFieldQueryFailure(.cannotComplete, queryingSubrole: true) == .unavailable)
 }
 
+@Test @MainActor func systemFocusMustBelongToPasteTargetBeforeInspectingSubrole() {
+    for pid in [target.pid + 1, nil] {
+        var inspected = false
+        let safety = AppKitPasteEnvironment.systemScopedSafety(for: target, focusedPID: pid) {
+            inspected = true
+            return .ordinary
+        }
+        #expect(safety == .unavailable)
+        #expect(!inspected)
+    }
+    for subrole in [FocusedFieldSafety.ordinary, .unsupported, .secure] {
+        #expect(AppKitPasteEnvironment.systemScopedSafety(for: target, focusedPID: target.pid) { subrole } == subrole)
+    }
+}
+
 @Test @MainActor func appScopedFallbackRequiresAnInspectableTextControl() {
     #expect(AppKitPasteEnvironment.appScopedSafety(role: kAXTextAreaRole, subrole: .ordinary) == .ordinary)
     #expect(AppKitPasteEnvironment.appScopedSafety(role: kAXTextAreaRole, subrole: .unsupported) == .ordinary)
@@ -239,6 +261,129 @@ private struct FakeError: Error {}
         #expect(environment.postedUsingControl == expectedControl)
         await coordinator.finishPendingCleanup()
     }
+}
+
+@Test(arguments: [false, true])
+@MainActor func anonymousRemoteSwitchToNamedDeviceStopsPaste(duringSync: Bool) async throws {
+    let environment = FakePasteEnvironment()
+    environment.capturedTarget = .init(pid: 43, bundleID: "test.remote", name: "Remote")
+    let coordinator = PasteCoordinator(environment: environment)
+    coordinator.setRemoteApplications([.init(bundleID: "test.remote", name: "Remote")])
+    coordinator.setRemoteDevices(["Mini": false])
+    let captured = try #require(coordinator.captureTarget())
+    #expect(captured.remoteDeviceName == nil)
+    if duringSync {
+        environment.onDelay = { [weak environment] _ in environment?.currentDevice = "Mini" }
+    } else {
+        environment.currentDevice = "Mini"
+    }
+    let result = await coordinator.paste(text: "test", to: captured, sessionID: UUID())
+    #expect(result == .failed("远程设备已切换或无法识别，请回到原设备重试"))
+    #expect(environment.postedPasteCount == 0)
+    #expect(environment.snapshotCount == (duringSync ? 1 : 0))
+    #expect((environment.transient != nil) == duringSync)
+    #expect((environment.restored != nil) == duringSync)
+}
+
+@Test @MainActor func remoteSwitchDuringSnapshotDoesNotWriteClipboard() async throws {
+    let environment = FakePasteEnvironment()
+    environment.capturedTarget = .init(pid: 43, bundleID: RemoteApplicationProfile.uuBundleID, name: "UU")
+    environment.currentDevice = "Mini"
+    let coordinator = PasteCoordinator(environment: environment)
+    coordinator.setRemoteDevices(["Mini": false, "PC": true])
+    let captured = try #require(coordinator.captureTarget())
+    environment.onSnapshot = { [weak environment] in environment?.currentDevice = "PC" }
+
+    let result = await coordinator.paste(text: "test", to: captured, sessionID: UUID())
+    #expect(result == .failed("远程设备已切换或无法识别，请回到原设备重试"))
+    #expect(environment.transient == nil)
+    #expect(environment.delays.isEmpty)
+    #expect(environment.postedPasteCount == 0)
+    #expect(environment.restored == nil)
+}
+
+@MainActor struct RemotePasteCoordinatorTests {
+    @Test(arguments: [FocusedFieldSafety.secure, .unavailable])
+    func unsafeFieldDuringSnapshotPreventsClipboardWrite(_ field: FocusedFieldSafety) async {
+        let environment = FakePasteEnvironment()
+        let coordinator = PasteCoordinator(environment: environment)
+        coordinator.setRemoteApplications([.init(bundleID: target.bundleID, name: target.name)])
+        environment.onSnapshot = { [weak environment] in environment?.fieldSafety = field }
+
+        let result = await coordinator.paste(text: "test", to: target, sessionID: UUID())
+        #expect(result == (field == .secure ? .failed("安全输入框不允许自动粘贴") : .fieldUnavailable))
+        #expect(environment.transient == nil)
+        #expect(environment.delays.isEmpty)
+        #expect(environment.postedPasteCount == 0)
+        #expect(environment.restored == nil)
+    }
+
+    enum SwitchTime: CaseIterable { case never, snapshot, sync }
+
+    @Test(arguments: [false, true], SwitchTime.allCases)
+    func unknownRemoteWindowsMustMatchAtWriteAndSend(configured: Bool, change: SwitchTime) async throws {
+        let environment = FakePasteEnvironment()
+        environment.capturedTarget = .init(pid: 43, bundleID: RemoteApplicationProfile.uuBundleID, name: "UU")
+        environment.currentDevice = "Desk A"
+        environment.currentWindow = UUID()
+        let coordinator = PasteCoordinator(environment: environment)
+        if configured { coordinator.setRemoteDevices(["Desk C": true]) }
+        let captured = try #require(coordinator.captureTarget())
+        #expect(captured.remoteDeviceName == nil)
+        let switchWindow = { [weak environment] in
+            environment?.currentWindow = UUID()
+            environment?.currentDevice = "Desk B"
+        }
+        switch change {
+        case .never: break
+        case .snapshot: environment.onSnapshot = switchWindow
+        case .sync: environment.onDelay = { _ in switchWindow() }
+        }
+
+        let result = await coordinator.paste(text: "test", to: captured, sessionID: UUID())
+        await coordinator.finishPendingCleanup()
+        #expect(result == (change == .never ? .sent : .failed("远程设备已切换或无法识别，请回到原设备重试")))
+        #expect(environment.postedPasteCount == (change == .never ? 1 : 0))
+        #expect((environment.transient != nil) == (change != .snapshot))
+        #expect((environment.restored != nil) == (change != .snapshot))
+    }
+}
+
+@Test @MainActor func copyDuringPrewriteRemoteDeviceCheckPreservesClipboard() async throws {
+    let environment = FakePasteEnvironment()
+    environment.capturedTarget = .init(pid: 43, bundleID: RemoteApplicationProfile.uuBundleID, name: "UU")
+    environment.currentDevice = "PC"
+    let coordinator = PasteCoordinator(environment: environment)
+    coordinator.setRemoteDevices(["PC": true])
+    let captured = try #require(coordinator.captureTarget())
+    environment.onSnapshot = { [weak environment] in
+        environment?.onDeviceQuery = { [weak environment] in environment?.changeCount = 99 }
+    }
+
+    let result = await coordinator.paste(text: "test", to: captured, sessionID: UUID())
+    #expect(result == .failed("剪贴板已被其他操作修改"))
+    #expect(environment.transient == nil)
+    #expect(environment.delays.isEmpty)
+    #expect(environment.postedPasteCount == 0)
+    #expect(environment.restored == nil)
+    #expect(environment.changeCount == 99)
+}
+
+@Test @MainActor func copyDuringFinalRemoteDeviceCheckPreventsPasteAndRestore() async throws {
+    let environment = FakePasteEnvironment()
+    environment.capturedTarget = .init(pid: 43, bundleID: RemoteApplicationProfile.uuBundleID, name: "UU")
+    environment.currentDevice = "PC"
+    let coordinator = PasteCoordinator(environment: environment)
+    coordinator.setRemoteDevices(["PC": true])
+    let captured = try #require(coordinator.captureTarget())
+    environment.onDelay = { [weak environment] _ in
+        environment?.onDeviceQuery = { [weak environment] in environment?.changeCount = 99 }
+    }
+    let result = await coordinator.paste(text: "test", to: captured, sessionID: UUID())
+    #expect(result == .failed("剪贴板已被其他操作修改"))
+    #expect(environment.postedPasteCount == 0)
+    #expect(environment.restored == nil)
+    #expect(environment.changeCount == 99)
 }
 
 @Test @MainActor func remoteSwitchDuringSynchronizationDoesNotPaste() async throws {
@@ -300,6 +445,24 @@ func pasteEventsUseOnlyTheSelectedModifier() throws {
     let local = try #require(AppKitPasteEnvironment.pasteEvents(usingControl: false))
     #expect(local.map(\.type) == [.keyDown, .keyUp])
     #expect(local.allSatisfy { $0.flags == .maskCommand })
+}
+
+@Test @MainActor
+func pasteDispatchRequiresFrontmostTargetAndSecureInputOff() throws {
+    for usingControl in [false, true] {
+        let events = try #require(AppKitPasteEnvironment.pasteEvents(usingControl: usingControl))
+        for (frontmost, secureInput, ownsClipboard) in [(false, false, true), (true, true, true),
+                                                       (true, false, false), (true, false, true)] {
+            var posted: [CGEventType] = []
+            let sent = AppKitPasteEnvironment.dispatchPaste(events, frontmost: frontmost, secureInput: secureInput,
+                                                           ownsClipboard: ownsClipboard) {
+                posted.append($0.type)
+            }
+            let allowed = frontmost && !secureInput && ownsClipboard
+            #expect(sent == allowed)
+            #expect(posted == (allowed ? [.keyDown, .keyUp] : []))
+        }
+    }
 }
 
 @Test @MainActor
@@ -681,7 +844,9 @@ func secureFieldAndHeldModifiersPreventKeyEvent() async {
 @Test @MainActor func remoteApplicationConfigurationNeverLeaksToLocalApps() async throws {
     let env = FakePasteEnvironment()
     env.capturedTarget = .init(pid: 45, bundleID: "test.local", name: "Local")
+    env.onDeviceQuery = { Issue.record("Local paste must not query remote devices") }
     let coordinator = PasteCoordinator(environment: env)
+    coordinator.setRemoteDevices(["PC": true])
     coordinator.setRemoteApplications([.init(bundleID: "test.remote", name: "Remote", usesControl: true)])
     let captured = try #require(coordinator.captureTarget())
     #expect(captured.remoteUsesControl == nil)

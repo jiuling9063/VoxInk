@@ -15,6 +15,7 @@ struct DictionaryPreferencesView: View {
     @State private var testText = L("请打开雨落。")
 
     @State private var choosingImport = false
+    @State private var importURL: URL?
     @State private var importPreview: UserDictionaryController.ImportPreview?
     @State private var fileError: String?
     @State private var exporting = false
@@ -39,7 +40,7 @@ struct DictionaryPreferencesView: View {
                 HStack {
                     Text(L("\(controller.entries.count) / 100 条")).font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    if controller.isUpdating { ProgressView().controlSize(.small) }
+                    if controller.isUpdating || importURL != nil { ProgressView().controlSize(.small) }
                     WorkspaceMenu(title: L("词库文件"), value: L("词库文件")) {
                         Button(L("导入 CSV…")) { choosingImport = true }
                             .disabled(!canEdit || !controller.isReady || controller.isUpdating)
@@ -82,7 +83,7 @@ struct DictionaryPreferencesView: View {
                     }.font(.callout).disabled(!canEdit || controller.isUpdating)
                     if entry.id != controller.entries.last?.id { Divider() }
                 }
-            }
+            }.disabled(importURL != nil)
             Section(L("文字预览")) {
                 ViewThatFits(in: .horizontal) {
                     HStack(alignment: .top, spacing: 18) { previewFields }
@@ -97,16 +98,20 @@ struct DictionaryPreferencesView: View {
                 DictionaryImportView(controller: controller, preview: preview, canEdit: canEdit)
             }
             .fileImporter(isPresented: $choosingImport, allowedContentTypes: [.commaSeparatedText]) { result in
+                do { importURL = try result.get() }
+                catch { fileError = error.localizedDescription }
+            }
+            .task(id: importURL) {
+                guard let url = importURL else { return }
+                defer { importURL = nil }
                 do {
-                    let url = try result.get()
-                    let scoped = url.startAccessingSecurityScopedResource()
-                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let handle = try FileHandle(forReadingFrom: url)
-                    defer { try? handle.close() }
-                    let data = try handle.read(upToCount: UserDictionaryCSV.maximumBytes + 1) ?? Data()
+                    let preview = try await controller.previewImport(from: url)
+                    guard !Task.isCancelled else { return }
                     controller.clearEditingError()
-                    importPreview = try controller.previewImport(data)
-                } catch { fileError = error.localizedDescription }
+                    importPreview = preview
+                } catch {
+                    if !Task.isCancelled { fileError = error.localizedDescription }
+                }
             }
             .fileExporter(isPresented: $exporting, document: exportDocument,
                           contentType: .commaSeparatedText, defaultFilename: exportName) { result in

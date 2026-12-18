@@ -28,8 +28,8 @@ struct ModelServicePicker: View {
                 }
                 if let id = current?.connection?.id, store.connectionTestConnectionID == id, !store.connectionTestMessage.isEmpty {
                     Text(store.connectionTestMessage).font(.callout).textSelection(.enabled)
-                    if !store.canStart && store.canCancel {
-                        Button(L("取消测试")) { Task { await store.cancel() } }
+                    if let token = store.activeConnectionTest(for: id) {
+                        Button(L("取消测试")) { Task { await store.cancelConnectionTest(token) } }
                     }
                 }
                 if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.orange) }

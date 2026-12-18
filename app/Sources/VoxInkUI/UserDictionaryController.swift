@@ -37,7 +37,7 @@ import VoxInkCore
         }
     }
 
-    public func candidate(source: String, replacement: String, id: UUID = UUID()) throws -> UserDictionaryEntry {
+    public nonisolated func candidate(source: String, replacement: String, id: UUID = UUID()) throws -> UserDictionaryEntry {
         guard source.utf8.count <= 512, replacement.utf8.count <= 512 else { throw UserDictionaryError.termTooLong }
         // Preserve script and proper names in multilingual dictionaries.
         let cleanSource = source.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -66,7 +66,7 @@ import VoxInkCore
         _ = await persist(entries.filter { $0.id != id })
     }
 
-    public struct ImportPreview: Identifiable {
+    public struct ImportPreview: Identifiable, Sendable {
         public let id = UUID()
         let original: [UserDictionaryEntry]
         let additions: [UserDictionaryEntry]
@@ -78,13 +78,41 @@ import VoxInkCore
     }
 
     public func previewImport(_ data: Data) throws -> ImportPreview {
+        try previewImport(data, entries: entries)
+    }
+
+    public func previewImport(from url: URL) async throws -> ImportPreview {
+        try await Task.detached(priority: .userInitiated) { [entries] in
+            try self.previewImport(Self.readCSV(url), entries: entries)
+        }.value
+    }
+
+    private nonisolated static func readCSV(_ url: URL) throws -> Data {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: UserDictionaryCSV.maximumBytes + 1) ?? Data()
+    }
+
+    // The byte limit is checked before normalization, so canonically equal strings may differ.
+    private struct ImportPair: Hashable {
+        let source: Data
+        let replacement: Data
+    }
+
+    private nonisolated func previewImport(_ data: Data, entries: [UserDictionaryEntry]) throws -> ImportPreview {
         let rows = try UserDictionaryCSV.decode(data)
         var known = Dictionary(uniqueKeysWithValues: entries.map { ($0.source, $0.replacement) })
+        var validated: [ImportPair: Result<UserDictionaryEntry, Error>] = [:]
         var additions: [UserDictionaryEntry] = [], notices: [String] = []
         var duplicates = 0, conflicts = 0, invalid = 0
         for row in rows {
             do {
-                let entry = try candidate(source: row.source, replacement: row.replacement)
+                let pair = ImportPair(source: Data(row.source.utf8), replacement: Data(row.replacement.utf8))
+                let result = validated[pair] ?? Result { try candidate(source: row.source, replacement: row.replacement) }
+                validated[pair] = result
+                let entry = try result.get()
                 if let target = known[entry.source] {
                     if target == entry.replacement { duplicates += 1 }
                     else {

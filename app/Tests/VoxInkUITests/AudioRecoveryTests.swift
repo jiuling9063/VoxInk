@@ -14,8 +14,12 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
     func configure(saveFails: Bool = false, discardFails: Bool = false, gateSave: Bool = false) {
         self.saveFails = saveFails; self.discardFails = discardFails; self.gateSave = gateSave
     }
+    func checkReplacement(of id: UUID) async throws {
+        if discardFails { throw Failure.disk }
+    }
     func save(_ source: URL) async throws -> RetainedAudio {
         if gateSave { await withCheckedContinuation { saveContinuation = $0 } }
+        if record != nil { try Task.checkCancellation() }
         if saveFails { throw Failure.disk }
         saves += 1
         let new = RetainedAudio(id: UUID(), createdAt: Date(), url: URL(fileURLWithPath: "/retained-\(saves).wav"))
@@ -67,6 +71,7 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
 
 @MainActor private final class RecoveryRecorder: AudioRecording {
     var isRecording = false
+    var lastRecordingReachedLimit = false
     func requestPermission() async -> Bool { true }
     func start() throws { isRecording = true }
     func stop() throws -> URL { isRecording = false; return URL(fileURLWithPath: "/prepared.wav") }
@@ -75,6 +80,11 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
 }
 
 @MainActor private final class CopyResultProbe { var succeeds = false }
+
+@MainActor private final class UnavailableCredentials: ModelCredentialStorage {
+    func read(_ id: UUID) throws -> String? { throw CloudServiceError.keychain }
+    func write(_ value: String?, for id: UUID) throws { throw CloudServiceError.keychain }
+}
 
 @MainActor struct AudioRecoveryTests {
     private let source = URL(fileURLWithPath: "/prepared.wav")
@@ -158,6 +168,39 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         await store.cancel()
     }
 
+    @Test(arguments: [false, true], [false, true])
+    func interruptedRecordingKeepsLocalRetryOnlyForOriginalAudio(sleep: Bool, saveFails: Bool) async throws {
+        let service = RecoveryTranscriber(), storage = RecoveryStorageStub()
+        let store = AppStore(service: service, pasteService: RecoveryPaste(), recorder: RecoveryRecorder(),
+                             preferences: nil, modelCredentials: UnavailableCredentials(),
+                             audioCleaner: { _ in }, audioRecovery: storage)
+        store.warmUp()
+        try await wait { store.modelState == .ready }
+        var connection = ModelConnection()
+        connection.purpose = .transcription
+        connection.name = "fixture"; connection.model = "fixture"; connection.baseURL = "https://fixture.invalid"
+        try store.saveAndSelectModelConnection(connection, apiKey: nil)
+        await store.transcribePrepared(source)
+        let first = try #require(store.retainedAudio)
+        try #require(store.localRetryAvailable)
+
+        await storage.configure(saveFails: saveFails)
+        let device = InputDevice(id: "headset", name: "Headset")
+        store.reconcileInputDevices([device], default: device)
+        store.beginRecording()
+        try await wait { store.phase == .recording }
+        if sleep { store.handleSystemSleepChange(sleeping: true) }
+        else { store.reconcileInputDevices([], default: nil) }
+        try await wait { store.phase == .failed }
+        if sleep { store.handleSystemSleepChange(sleeping: false) }
+        #expect(store.canRetryAudio)
+        #expect((store.retainedAudio == first) == saveFails)
+        #expect(store.localRetryAvailable == saveFails)
+        store.retryRetainedAudio(useLocal: true)
+        try await wait { store.canStart }
+        #expect(service.urls == (saveFails ? [first.url] : []))
+    }
+
     @Test func failureRetryKeepsDeadlineAndNeverAutomaticallyPastes() async throws {
         let service = RecoveryTranscriber(); service.failure = RecoveryStorageStub.Failure.disk
         let storage = RecoveryStorageStub(); let paste = RecoveryPaste(); let store = make(service, storage, paste: paste)
@@ -167,6 +210,7 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         try await wait { store.canStart }
         let record = try #require(store.retainedAudio)
         #expect(store.phase == .failed)
+        #expect(store.status.contains("可重试识别"))
         service.failure = nil
         store.retryRetainedAudio()
         try await wait { store.canStart }
@@ -250,6 +294,115 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         #expect(store.retainedAudio == record)
     }
 
+    @Test func cancellingUnrelatedWorkNeverDeletesThePreviousRecording() async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        let store = make(service, storage)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        service.blockPreparation = true
+        store.warmUp()
+        try await wait { service.preparation != nil }
+        await store.cancel()
+        #expect(store.retainedAudio == previous)
+        #expect(await storage.record == previous)
+        store.scheduleFixedTextTest()
+        await store.cancel()
+        #expect(await storage.record == previous)
+    }
+
+    @Test func quittingDuringRetryLeavesTheOriginalRecordingRecoverable() async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        let store = make(service, storage)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        service.blocked = true
+        store.retryRetainedAudio()
+        try await wait { service.continuation != nil }
+        await store.shutdown()
+        #expect(await storage.record == previous)
+    }
+
+    @Test func historyCopyCleansOnlyTheMatchingAudioEvenWithIdenticalText() async throws {
+        let storage = RecoveryStorageStub(), copy = CopyResultProbe()
+        let store = make(RecoveryTranscriber(), storage, copy: { _ in copy.succeeds })
+        await store.transcribePrepared(source)
+        let first = try #require(store.sessionHistory.first)
+        await store.transcribePrepared(source)
+        let second = try #require(store.sessionHistory.first)
+        let record = try #require(store.retainedAudio)
+        #expect(first.text == second.text)
+        #expect(!store.copyHistory(second))
+        copy.succeeds = true
+        #expect(store.copyHistory(first))
+        try await wait { store.canStart }
+        #expect(await storage.record == record)
+        store.retryRetainedAudio()
+        try await wait { store.canStart }
+        store.armFixedTextTest()
+        store.handleGlobalShortcut()
+        try await wait { store.canStart }
+        #expect(await storage.record == record)
+        #expect(store.copyHistory(second))
+        try await wait { store.canStart }
+        #expect(store.retainedAudio == nil)
+        #expect(await storage.record == nil)
+    }
+
+    @Test func copyingHistoryAfterNewFailurePreservesItsRecovery() async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        let store = make(service, storage)
+        await store.transcribePrepared(source)
+        let entry = try #require(store.sessionHistory.first)
+        service.failure = RecoveryStorageStub.Failure.disk
+        await store.transcribePrepared(source)
+        let record = try #require(store.retainedAudio)
+        #expect(store.copyHistory(entry))
+        try await wait { store.canStart }
+        #expect(await storage.record == record)
+        #expect(store.phase == .failed && store.recovery == .reloadModel)
+    }
+
+    @Test func historyKeepsEachOriginalAndClearingDoesNotRemoveWorkbenchOrAudio() async throws {
+        let service = RecoveryTranscriber(), storage = RecoveryStorageStub()
+        var copied: [String] = []
+        let store = make(service, storage, copy: { copied.append($0); return true })
+        store.setSpeechLanguage(.mandarin)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.sessionHistory.first)
+        service.text = "今天开会。"
+        await store.transcribePrepared(source)
+        let current = try #require(store.sessionHistory.first)
+        let audio = try #require(store.retainedAudio)
+        #expect(store.sessionCharacterCount == "软件恢复成功。今天开会。".count)
+        #expect(current.original == nil)
+        #expect(store.copyHistory(previous, original: true))
+        #expect(store.copyHistory(previous))
+        #expect(copied == ["軟體恢復成功。", "软件恢复成功。"])
+        store.clearSessionHistory()
+        #expect(store.sessionHistory.isEmpty && store.sessionCharacterCount == 0)
+        #expect(!store.copyHistory(previous) && !store.copyHistory(current))
+        #expect(store.transcript == "今天开会。" && store.retainedAudio == audio)
+        store.copyResult()
+        try await wait { store.canStart }
+        #expect(copied == ["軟體恢復成功。", "软件恢复成功。", "今天开会。"])
+        #expect(await storage.record == nil)
+    }
+
+    @Test func startupChecksCannotBeSkippedByCancellingModelPreparation() async throws {
+        let audio = RetainedAudio(id: UUID(), createdAt: Date(), url: source)
+        let storage = RecoveryStorageStub(record: audio), service = RecoveryTranscriber()
+        service.blockPreparation = true
+        let store = make(service, storage)
+        store.prepareForUse()
+        #expect(!store.canCancel)
+        await store.cancel()
+        try await wait { service.preparation != nil }
+        #expect(store.canCancel && store.retainedAudio == audio)
+        await store.cancel()
+        #expect(await storage.record == audio)
+        await store.shutdown()
+    }
+
     @Test func copyingPreviousTextDoesNotDeleteNewFailedAudio() async throws {
         let service = RecoveryTranscriber(); let storage = RecoveryStorageStub(); let store = make(service, storage)
         await store.transcribePrepared(source)
@@ -307,13 +460,72 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         #expect(store.transcript == previous)
     }
 
+    private func waitForSave(_ storage: RecoveryStorageStub) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await storage.saveContinuation == nil, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(await storage.saveContinuation != nil)
+    }
+
+    @Test(arguments: [true, false])
+    func shutdownFinishesPendingRecoverySave(interrupted: Bool) async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        await storage.configure(gateSave: true)
+        service.failure = RecoveryStorageStub.Failure.disk
+        let store = make(service, storage)
+        store.handleShortcutPressed()
+        try await wait { store.phase == .recording }
+        if interrupted { store.handleSystemSleepChange(sleeping: true) }
+        else { store.handleShortcutReleased() }
+        try await waitForSave(storage)
+        let shutdown = Task { await store.shutdown() }
+        try await wait { store.phase == .cancelling }
+        await storage.releaseSave()
+        await shutdown.value
+        #expect(await storage.record != nil)
+    }
+
+    @Test func shutdownInvalidatesScheduledPasteBeforeWaitingForDownload() async throws {
+        let service = RecoveryTranscriber(), paste = RecoveryPaste()
+        service.blockPreparation = true
+        let store = AppStore(service: service, pasteService: paste, preferences: nil, microphoneStatus: { .authorized })
+        store.refreshPermissions()
+        store.configureShortcutRegistration { _ in true }
+        store.chooseSetupUsage(.local)
+        store.prepareAndAdvanceSetup()
+        try await wait { service.preparation != nil }
+        store.startSetupTextTest()
+        store.handleGlobalShortcut()
+        try #require(store.phase == .pasting && paste.calls == 0)
+        await store.shutdown()
+        #expect(paste.calls == 0)
+    }
+
+    @Test(arguments: [true, false])
+    func copyingCurrentHistoryResolvesPasteAndLimitNotices(atLimit: Bool) async throws {
+        let recorder = RecoveryRecorder(), paste = RecoveryPaste()
+        paste.outcome = .fieldUnavailable
+        let store = AppStore(service: RecoveryTranscriber(), pasteService: paste, recorder: recorder,
+                             preferences: nil, audioCleaner: { _ in }, audioRecovery: RecoveryStorageStub(),
+                             clipboardWriter: { _ in true })
+        store.deferSetup()
+        store.handleShortcutPressed()
+        try await wait { store.phase == .recording }
+        recorder.lastRecordingReachedLimit = atLimit
+        store.handleShortcutReleased()
+        try await wait { store.canStart }
+        try #require(atLimit ? store.recordingLimitReached : store.recovery == .fieldUnavailable)
+        let entry = try #require(store.sessionHistory.first)
+        try #require(store.copyHistory(entry))
+        try await wait { store.canStart }
+        #expect(store.retainedAudio == nil && store.phase == .ready)
+        #expect(store.recovery == nil && !store.recordingLimitReached)
+    }
+
     @Test func cancellationWaitsForLateSaveAndRemovesIt() async throws {
         let storage = RecoveryStorageStub(); await storage.configure(gateSave: true)
         let store = make(RecoveryTranscriber(), storage)
         store.importAudio(source)
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        while await storage.saveContinuation == nil, ContinuousClock.now < deadline { await Task.yield() }
-        try #require(await storage.saveContinuation != nil)
+        try await waitForSave(storage)
         let cancel = Task { await store.cancel() }
         try await wait { store.phase == .cancelling }
         await storage.releaseSave()
@@ -321,6 +533,44 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         #expect(await storage.record == nil)
         #expect(store.retainedAudio == nil)
         #expect(store.phase == .ready)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func failedSaveNeverOffersRetryOfUnsavedSpeech(hasPrevious: Bool, unclear: Bool) async throws {
+        let service = RecoveryTranscriber(), storage = RecoveryStorageStub()
+        let store = make(service, storage)
+        if hasPrevious { await store.transcribePrepared(source) }
+        let previous = store.retainedAudio
+        await storage.configure(saveFails: true)
+        if unclear { service.failure = QwenTranscriptionService.ServiceError.noSpeechDetected }
+        else { service.failure = RecoveryStorageStub.Failure.disk }
+        await store.transcribePrepared(URL(fileURLWithPath: "/second.wav"))
+        #expect(!store.status.contains("重试"))
+        #expect(store.status.contains(unclear ? "没有检测到清晰语音" : "识别失败"))
+        if !unclear { #expect(store.recovery == .reloadModel) }
+        #expect(store.recoveryStorageWarning?.contains("上一条") == hasPrevious)
+        #expect(store.canRetryAudio == hasPrevious)
+        if let previous {
+            service.failure = nil
+            store.retryRetainedAudio()
+            try await wait { store.canStart }
+            #expect(service.urls.last == previous.url)
+            #expect(store.retainedAudio == previous)
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func retryAdviceRequiresSavedAudio(detectorFailed: Bool, saveFails: Bool) async {
+        let service = RecoveryTranscriber(), storage = RecoveryStorageStub()
+        let store = make(service, storage)
+        await storage.configure(saveFails: saveFails)
+        if detectorFailed { service.failure = SpeechActivityError.unavailable }
+        else { service.text = " " }
+        await store.transcribePrepared(source)
+        #expect(store.status.contains(detectorFailed ? "语音检测" : "没有识别到文字"))
+        #expect(store.status.contains("重试") == !saveFails)
+        #expect(store.canRetryAudio == !saveFails)
+        #expect(store.recovery == .recordAgain)
     }
 
     @Test func storageFailureStillShowsRecognizedText() async {
@@ -343,6 +593,105 @@ private actor RecoveryStorageStub: AudioRecoveryStorage {
         #expect(store.retainedAudio == nil)
         #expect(await storage.record == nil)
         await store.shutdown()
+    }
+
+    @Test func staleDeleteConfirmationCannotRemoveNewAudio() async throws {
+        let storage = RecoveryStorageStub(), store = make(RecoveryTranscriber(), storage)
+        await store.transcribePrepared(source)
+        let old = try #require(store.retainedAudio)
+        await store.transcribePrepared(source)
+        let current = try #require(store.retainedAudio)
+        try #require(current.id != old.id)
+        store.deleteRetainedAudio(ifMatching: old.id)
+        try await wait { store.canStart }
+        #expect(await storage.record == current)
+        #expect(store.retainedAudio == current)
+        store.deleteRetainedAudio(ifMatching: current.id)
+        try await wait { store.canStart }
+        #expect(await storage.record == nil)
+        #expect(store.retainedAudio == nil && !store.transcript.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func newRecognitionCannotLosePreviousAudioOnCancelOrQuit(quit: Bool) async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        let store = make(service, storage)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        service.blocked = true
+        store.importAudio(source)
+        try await wait { service.continuation != nil }
+        if quit { await store.shutdown() } else { await store.cancel() }
+        #expect(await storage.record == previous)
+        #expect(store.retainedAudio == previous)
+        if !quit {
+            store.copyResult()
+            try await wait { store.canStart }
+            #expect(await storage.record == nil)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func cancellingPendingReplacementKeepsOriginal(quit: Bool) async throws {
+        let storage = RecoveryStorageStub(), store = make(RecoveryTranscriber(), storage)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        await storage.configure(gateSave: true)
+        store.importAudio(source)
+        try await waitForSave(storage)
+        let stop = Task { if quit { await store.shutdown() } else { await store.cancel() } }
+        try await wait { store.phase == .cancelling }
+        await storage.releaseSave()
+        await stop.value
+        #expect(await storage.record == previous)
+        #expect(store.retainedAudio == previous)
+    }
+
+    @Test func silenceDeliveryAndFailedReplacementKeepOriginal() async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber(), paste = RecoveryPaste()
+        let store = make(service, storage, paste: paste)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        let entry = try #require(store.sessionHistory.first)
+        service.failure = QwenTranscriptionService.ServiceError.noSpeech
+        await store.transcribePrepared(source)
+        #expect(await storage.record == previous)
+        service.failure = nil
+        store.handleShortcutPressed()
+        try await wait { store.phase == .recording }
+        store.handleShortcutReleased()
+        try await wait { store.canStart }
+        #expect(paste.calls == 1)
+        #expect(await storage.record == previous)
+        await storage.configure(saveFails: true)
+        await store.transcribePrepared(source)
+        store.copyResult()
+        try await wait { store.canStart }
+        #expect(store.recoveryStorageWarning != nil)
+        #expect(await storage.record == previous)
+        #expect(store.copyHistory(entry))
+        try await wait { store.canStart }
+        #expect(await storage.record == nil)
+    }
+
+    @Test func queuedEscapeCannotDeleteANewerRetryAfterDeviceLoss() async throws {
+        let storage = RecoveryStorageStub(), service = RecoveryTranscriber()
+        let store = make(service, storage)
+        await store.transcribePrepared(source)
+        let previous = try #require(store.retainedAudio)
+        let mic = InputDevice(id: "usb", name: "USB")
+        store.reconcileInputDevices([mic], default: mic)
+        store.selectDevice(mic.id)
+        store.handleShortcutPressed()
+        try #require(store.phase == .loading)
+        store.handleShortcutCancelled()
+        store.reconcileInputDevices([], default: nil)
+        try #require(store.recovery == .deviceDisconnected)
+        service.text = "重试成功。"
+        store.retryRetainedAudio()
+        try await wait { store.canStart }
+        #expect(store.transcript == service.text)
+        #expect(await storage.record == previous)
     }
 
     @Test func deletionFailureLeavesActionableState() async throws {

@@ -12,7 +12,7 @@ import Testing
 
     @Test func protectsHighRiskOriginalSubstringsAcrossAllRules() {
         let protected = [
-            "https://example.com/繁體?a=1.2&b=3", "user@例子.公司", "/Users/test/繁體.txt",
+            "https://example.com/繁體?a=1.2&b=3", "user@例子.公司", "¥12user@範例.公司", "/Users/test/繁體.txt",
             "\"/Users/test/繁體  文件.txt\"", "../繁體/檔案.swift", "C:\\繁體\\檔案.txt",
             "v1.2.3-beta", "-1,234.50", "¥  12,345.60", "€  1\u{202F}234.50", "1  234  567", "2026 年  9 月 9 日", "08:03:02", "12.5％",
             "貳佰", "foo_繁體", "`let 軟體  =  123;;`", "```swift\n\tlet 軟體  =  \"呃，\"\n\n\n```",
@@ -29,6 +29,15 @@ import Testing
     @Test func mixedChineseAfterEnglishStillConverts() {
         #expect(processor.process("Swift開發軟體，Today是週三，VoxInk支援繁體轉簡體。").text == "Swift开发软件，Today是周三，VoxInk支持繁体转简体。")
         #expect(processor.process("軟  體平台與檔  案").text == "软件平台与文件")
+    }
+
+    @Test func longUnpunctuatedProseConvertsWithOrWithoutAnEmail() {
+        let prose = String(repeating: "今天需要討論語音輸入", count: 200)
+        let expected = String(repeating: "今天需要讨论语音输入", count: 200)
+        for suffix in ["", "，請寄給 user+test@範例.公司"] {
+            let result = LanguageTextProcessor.process(prose + suffix, language: .mandarin, output: .simplified)
+            #expect(result.text == expected + (suffix.isEmpty ? "" : "，请寄给 user+test@範例.公司"))
+        }
     }
 
     @Test func removesOnlyCommaDelimitedSentenceInitialHesitation() {

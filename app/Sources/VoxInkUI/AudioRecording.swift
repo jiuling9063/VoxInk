@@ -3,6 +3,7 @@ import VoxInkCore
 
 @MainActor public protocol AudioRecording: AnyObject {
     var isRecording: Bool { get }
+    var lastRecordingReachedLimit: Bool { get }
     func requestPermission() async -> Bool
     func start() async throws
     func stop() async throws -> URL
@@ -12,6 +13,7 @@ import VoxInkCore
 }
 
 extension AudioRecording {
+    public var lastRecordingReachedLimit: Bool { false }
     public func finishPendingCleanup() async {}
 }
 

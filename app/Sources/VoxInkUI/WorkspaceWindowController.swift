@@ -87,6 +87,8 @@ import SwiftUI
 
     public func openRoute(_ route: String) { navigation.open(route) }
 
+    public func showRecordingControls() { navigation.page = .input }
+
     public func present() {
         window?.deminiaturize(nil)
         showWindow(nil)

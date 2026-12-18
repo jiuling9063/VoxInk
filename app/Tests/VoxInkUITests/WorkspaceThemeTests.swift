@@ -14,6 +14,8 @@ import Testing
                     contrast(theme.ink, theme.paper),
                     contrast(theme.ink, theme.background),
                     contrast(theme.accent, theme.paper),
+                    contrast(theme.caution, theme.paper),
+                    contrast(theme.caution, theme.background),
                     contrast(theme.accentForeground, theme.accent)
                 ]
             }

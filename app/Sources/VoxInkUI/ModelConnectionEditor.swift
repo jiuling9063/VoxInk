@@ -69,13 +69,17 @@ struct ModelConnectionEditor: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    Button(draft.connection.purpose == .transcription ? L("选音频测试") : L("测试连接")) {
-                        let audio = draft.connection.purpose == .transcription ? ModelServicePicker.chooseTestAudio() : nil
-                        guard audio != nil || draft.connection.purpose == .polishing else { return }
-                        showsDraftTest = true
-                        store.testModelConnection(draft.connection, audioURL: audio, apiKey: usesSavedKey ? nil : draft.apiKey,
-                                                  clearKey: draft.clearKey, reuseKeyFrom: usesSavedKey ? credentialSource?.id : nil)
-                    }.disabled(!canSave || !store.canEditModelServices)
+                    if let token = store.activeConnectionTest(for: draft.connection.id) {
+                        Button(L("取消测试")) { Task { await store.cancelConnectionTest(token) } }
+                    } else {
+                        Button(draft.connection.purpose == .transcription ? L("选音频测试") : L("测试连接")) {
+                            let audio = draft.connection.purpose == .transcription ? ModelServicePicker.chooseTestAudio() : nil
+                            guard audio != nil || draft.connection.purpose == .polishing else { return }
+                            showsDraftTest = true
+                            store.testModelConnection(draft.connection, audioURL: audio, apiKey: usesSavedKey ? nil : draft.apiKey,
+                                                      clearKey: draft.clearKey, reuseKeyFrom: usesSavedKey ? credentialSource?.id : nil)
+                        }.disabled(!canSave || !store.canEditModelServices)
+                    }
                     Spacer()
                     Button(L("取消")) { dismiss() }.keyboardShortcut(.cancelAction)
                     Button(L("保存并使用")) { save() }
@@ -174,7 +178,8 @@ struct ModelConnectionEditor: View {
                     TextField(L("超时（秒）"), value: $draft.connection.timeoutSeconds, format: .number)
                         .textFieldStyle(.roundedBorder).frame(width: 100)
                 }
-                if draft.connection.purpose == .polishing {
+                let invalidParameters = (try? draft.connection.extraBody()) == nil
+                if draft.connection.purpose == .polishing || invalidParameters {
                     field(L("额外请求参数")) {
                         TextEditor(text: $draft.connection.extraBodyJSON)
                             .font(.system(.callout, design: .monospaced))
@@ -182,6 +187,10 @@ struct ModelConnectionEditor: View {
                             .focused($parametersFocused)
                             .modifier(WorkspaceInputSurface(focused: parametersFocused))
                             .accessibilityLabel(L("额外请求参数"))
+                        if invalidParameters {
+                            Text(CloudServiceError.invalidParameters.localizedDescription)
+                                .font(.caption).foregroundStyle(VoxInkTheme(scheme: scheme).caution)
+                        }
                     }
                 }
                 if let url = draft.provider.documentationURL(for: draft.connection.purpose) {

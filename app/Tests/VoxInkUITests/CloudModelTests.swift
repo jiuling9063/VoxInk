@@ -60,9 +60,16 @@ private actor MockModelTransport: ModelHTTPTransport {
 private actor LocalFixtureTranscriber: TranscriptionService {
     private(set) var calls = 0
     private(set) var preparations = 0
-    func prepare() async throws { preparations += 1 }
-    func transcribe(url: URL) async throws -> String { calls += 1; return "明天开会" }
-    func cancel() async {}
+    private(set) var steps: [String] = []
+    func prepare() async throws { preparations += 1; steps.append("load") }
+    private let silent: Bool
+    init(silent: Bool = false) { self.silent = silent }
+    func transcribe(url: URL) async throws -> String {
+        calls += 1
+        if silent { throw QwenTranscriptionService.ServiceError.noSpeech }
+        return "明天开会"
+    }
+    func cancel() async { steps.append("release") }
 }
 
 private actor LocalFixturePolisher: PolishingService {
@@ -82,6 +89,80 @@ private func signalFixture() throws -> URL {
     let file = try AVAudioFile(forWriting: url, settings: format.settings)
     try file.write(from: buffer)
     return url
+}
+
+struct CloudModelTests {
+    @Test(arguments: [
+        #"{"API_KEY":"fixture"}"#, #"{"Authorization":"fixture"}"#,
+        #"{"options":{"apiKey":"fixture"}}"#, #"{"headers":{"X-API-Key":"fixture"}}"#,
+        #"{"options":[null,[{"authorization":"fixture"}]]}"#, #"{"options":[{"api_key":"fixture"}]}"#,
+        #"{"headers":{"Proxy-Authorization":"fixture"}}"#, #"{"provider":{"access_token":"fixture"}}"#
+    ])
+    func rejectsCredentialFieldsInExtraParameters(parameters: String) {
+        var config = connection()
+        config.extraBodyJSON = parameters
+        #expect(throws: CloudServiceError.invalidParameters) { try config.validate() }
+    }
+
+    @MainActor @Test(arguments: [ModelServicePurpose.transcription, .polishing], [
+        #"{"options":[{"api_secret":"fixture"}]}"#,
+        #"{"headers":{"x-goog-api-key":"fixture"}}"#,
+        #"{"headers":[{"X-Provider-API_\u004bEY":"fixture"}]}"#,
+        #"{"headers":[{"aUtHoRiZaTiOn":"fixture"}]}"#,
+        #"{"headers":{},"headers":{"Authorization":"fixture"}}"#,
+        #"{"headers":{"Authorization":"fixture"},"headers":{}}"#,
+        #"{"options":[{"limit":1,"lim\u0069t":2}]}"#
+    ])
+    func rejectsUnsafeParametersBeforeSavingEitherPurpose(purpose: ModelServicePurpose, parameters: String) throws {
+        let suite = "VoxInk.UnsafeParameters." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keys = MemoryModelCredentials()
+        let store = AppStore(preferences: defaults, modelCredentials: keys)
+        var config = connection(purpose)
+        config.extraBodyJSON = parameters
+        #expect(throws: CloudServiceError.invalidParameters) { try store.saveModelConnection(config, apiKey: "fixture") }
+        #expect(store.modelServices.connections.isEmpty)
+        #expect(defaults.data(forKey: "modelServices.v1") == nil)
+        #expect(try keys.read(config.id) == nil)
+    }
+
+    @Test func rejectsDuplicateKeysHiddenByEncodingDetection() throws {
+        // U+0122 contains a quote byte in UTF-16LE, but is not a JSON delimiter.
+        let bytes = try #require(#"{"key":"Ģ","key":2}"#.data(using: .utf16LittleEndian))
+        var config = connection()
+        config.extraBodyJSON = String(decoding: bytes, as: UTF8.self)
+        #expect(throws: CloudServiceError.invalidParameters) { try config.validate() }
+    }
+
+    @Test func allowsRepeatedValuesAndKeysInSeparateObjects() throws {
+        var config = connection()
+        config.extraBodyJSON = #"{"options":[{"label":"a\":b\\"},{"label":"a\":b\\"}],"separator":"\u0000"}"#
+        let body = try config.extraBody()
+        let options = try #require(body["options"] as? [[String: String]])
+        #expect(options.map { $0["label"] } == ["a\":b\\", "a\":b\\"])
+        #expect(body["separator"] as? String == "\0")
+    }
+
+    @Test func rejectsCredentialsBeforeSendingPolishRequest() async {
+        let transport = MockModelTransport()
+        var config = connection()
+        config.extraBodyJSON = #"{"provider":[{"api-key":"fixture"}]}"#
+        let client = CloudModelClient(connection: config, apiKey: nil, transport: transport)
+        await #expect(throws: CloudServiceError.invalidParameters) { try await client.polish("明天开会", language: .mandarin) }
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test func allowsTokenLimitsAndNestedProviderOptions() throws {
+        var config = connection()
+        config.extraBodyJSON = #"{"max_tokens":512,"options":[{"model":"authorization","max_output_tokens":128}]}"#
+        let body = try config.extraBody()
+        #expect(body["max_tokens"] as? Int == 512)
+        let options = try #require(body["options"] as? [[String: Any]])
+        #expect(options.first?["max_output_tokens"] as? Int == 128)
+        config.purpose = .transcription
+        #expect(try config.extraBody().isEmpty)
+    }
 }
 
 struct CloudModelClientTests {
@@ -586,13 +667,14 @@ struct CloudModelClientTests {
         await store.shutdown()
     }
 
-    @Test func explicitLocalRetryUsesSavedAudioWithoutChangingCloudSelection() async throws {
+    @Test(arguments: [false, true])
+    func explicitLocalRetryUsesSavedAudioWithoutChangingCloudSelection(silent: Bool) async throws {
         let url = try signalFixture()
         let path = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
         defer { free(path) }
         let directory = URL(fileURLWithPath: String(cString: path)).appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory); try? FileManager.default.removeItem(at: url) }
-        let local = LocalFixtureTranscriber(), transport = MockModelTransport(status: 401)
+        let local = LocalFixtureTranscriber(silent: silent), transport = MockModelTransport(status: 401)
         let store = AppStore(service: local, preferences: nil, modelCredentials: MemoryModelCredentials(),
                              modelTransport: transport, cloudSpeechDetector: { _ in true }, audioCleaner: { _ in },
                              audioRecovery: AudioRecoveryStore(root: directory))
@@ -610,6 +692,9 @@ struct CloudModelClientTests {
         #expect(store.modelServices.transcriptionID == config.id)
         #expect(await local.calls == 1)
         #expect(await transport.requests.count == 1)
+        try store.selectModelService(nil, for: .transcription)
+        while !store.canStart { await Task.yield() }
+        #expect(await local.steps == ["load", "release", "release", "load"])
         await store.shutdown()
     }
 
@@ -628,6 +713,61 @@ struct CloudModelClientTests {
         #expect(store.modelState == .notLoaded)
         #expect(await local.calls == 0)
         #expect(store.sessionHistory.isEmpty)
+        await store.shutdown()
+    }
+
+    @Test func staleConnectionCancellationCannotStopNextTest() async throws {
+        let store = AppStore(service: LocalFixtureTranscriber(), preferences: nil,
+                             modelCredentials: MemoryModelCredentials(), modelTransport: MockModelTransport())
+        let config = connection()
+        store.testModelConnection(config, audioURL: nil)
+        let first = try #require(store.activeConnectionTest(for: config.id))
+        while !store.canStart { await Task.yield() }
+        #expect(store.activeConnectionTest(for: config.id) == nil)
+        store.testModelConnection(config, audioURL: nil)
+        let current = try #require(store.activeConnectionTest(for: config.id))
+        #expect(store.activeConnectionTest(for: UUID()) == nil)
+        await store.cancelConnectionTest(first)
+        #expect(first != current && store.phase == .loading)
+        await store.cancelConnectionTest(current)
+        #expect(store.canStart)
+        store.scheduleFixedTextTest(after: .seconds(30))
+        #expect(store.activeConnectionTest(for: config.id) == nil)
+        await store.cancelConnectionTest(current)
+        #expect(store.phase == .loading)
+        await store.cancel()
+    }
+
+    @Test func switchingToCloudReleasesColdWorkerAfterEmptyResult() async throws {
+        let local = LocalFixtureTranscriber(silent: true)
+        let store = AppStore(service: local, preferences: nil, modelCredentials: MemoryModelCredentials(),
+                             audioCleaner: { _ in })
+        store.warmUp()
+        await store.cancel()
+        try #require(store.modelState == .notLoaded)
+        await store.transcribePrepared(URL(fileURLWithPath: "/fixture.wav"))
+        try #require(await local.calls == 1)
+        let prior = await local.steps
+        try store.saveAndSelectModelConnection(connection(.transcription), apiKey: nil)
+        try store.selectModelService(nil, for: .transcription)
+        while !store.canStart { await Task.yield() }
+        #expect(await local.steps == prior + ["release", "load"])
+        await store.shutdown()
+    }
+
+    @Test func switchingToCloudReleasesWorkerBeforeLocalReload() async throws {
+        let local = LocalFixtureTranscriber()
+        let store = AppStore(service: local, preferences: nil, modelCredentials: MemoryModelCredentials())
+        store.warmUp()
+        while !store.canStart { await Task.yield() }
+        let config = connection(.transcription)
+        try store.saveModelConnection(config, apiKey: nil)
+        try store.selectModelService(config.id, for: .transcription)
+        #expect(store.transcriptionReady && store.modelState == .notLoaded)
+        try store.selectModelService(nil, for: .transcription)
+        while !store.canStart { await Task.yield() }
+        #expect(await local.steps == ["load", "release", "load"])
+        #expect(store.transcriptionReady)
         await store.shutdown()
     }
 

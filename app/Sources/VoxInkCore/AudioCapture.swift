@@ -28,6 +28,7 @@ public final class AudioCapture {
     private let worker = DispatchQueue(label: "local.voxink.audio-capture", qos: .userInitiated)
     private var session: CaptureSession?
     private var started = false
+    public private(set) var lastRecordingReachedLimit = false
 
     public init() {}
 
@@ -52,7 +53,7 @@ public final class AudioCapture {
         session = next
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                worker.async { [worker] in
+                worker.async {
                     continuation.resume(with: Result { try next.start(deviceUID: device) })
                 }
             }
@@ -74,11 +75,13 @@ public final class AudioCapture {
         guard started, let session else { throw AudioCaptureError.notRecording }
         self.session = nil
         started = false
-        return try await withCheckedThrowingContinuation { continuation in
+        let result: (url: URL, reachedLimit: Bool) = try await withCheckedThrowingContinuation { continuation in
             worker.async {
                 continuation.resume(with: Result { try session.stop() })
             }
         }
+        lastRecordingReachedLimit = result.reachedLimit
+        return result.url
     }
 
     public func cancel() {
@@ -171,11 +174,12 @@ private final class CaptureSession: @unchecked Sendable {
         return .init(elapsed: callbacks.sync { Double(bytes) / 32_000 }, level: min(1, max(0, meter.mPeakPower)))
     }
 
-    func stop() throws -> URL {
+    func stop() throws -> (url: URL, reachedLimit: Bool) {
         guard let url = recordingURL else { throw AudioCaptureError.notRecording }
         close()
         recordingURL = nil
-        return url
+        // The last buffer can fill the file between the UI sample and AudioQueue disposal.
+        return (url, callbacks.sync { bytes >= Self.maximumBytes })
     }
 
     func cancel() {

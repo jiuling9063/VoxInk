@@ -227,6 +227,7 @@ struct PermissionSettingsContent: View {
 
 struct ModelSettingsContent: View {
     @ObservedObject var store: AppStore
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         ModelServicePicker(store: store, purpose: .transcription)
         if store.modelServices.transcriptionID == nil { localSettings }
@@ -239,7 +240,7 @@ struct ModelSettingsContent: View {
                         tone: store.modelState == .ready ? .good : (store.modelState == .failed ? .warning : .quiet))
             Spacer()
             Button(store.modelState == .needsDownload ? L("下载或继续安装") : L("检查并修复模型")) { store.installModel() }
-                .disabled(!store.canStart)
+                .disabled(!store.canStart || store.transcriptionPreparing)
         }
         Text(L("识别在本机完成。首次下载约 713 MB，支持中断后继续。"))
             .font(.callout).foregroundStyle(.secondary)
@@ -247,10 +248,10 @@ struct ModelSettingsContent: View {
             ProgressView(progress.title, value: progress.fraction)
         }
         if store.recovery == .installModel || store.recovery == .reloadModel || store.recovery == .checkInstallation {
-            Text(store.status).font(.caption).foregroundStyle(.orange)
+            Text(store.status).font(.caption).foregroundStyle(VoxInkTheme(scheme: scheme).caution)
         }
-        if store.modelState == .loading && store.canCancel {
-            Button(L("取消准备")) { Task { await store.cancel() } }
+        if let token = store.modelPreparationID {
+            Button(L("取消准备")) { Task { await store.cancelModelPreparation(token) } }
         }
     }
 }

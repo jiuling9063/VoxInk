@@ -10,7 +10,10 @@ public struct ContentView: View {
     @ObservedObject private var store: AppStore
     @State private var preview: SessionTranscript?
     @State private var importing = false
+    @State private var pendingDeletion: UUID?
     @State private var showingOriginal = false
+    @State private var copyFeedback: String?
+    @State private var recentCopyID: UUID?
     @StateObject private var navigation: WorkspaceNavigation
     private var page: WorkspacePage {
         get { navigation.page }
@@ -29,6 +32,14 @@ public struct ContentView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
+            if !store.clipboardCleanupWarning.isEmpty {
+                HStack(spacing: 12) {
+                    Label(store.clipboardCleanupWarning, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(theme.caution).fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button(L("好")) { store.dismissClipboardWarning() }
+                }.font(.callout).padding(12).background(theme.caution.opacity(0.07))
+            }
             ScrollViewReader { scroll in
                 HStack(spacing: 0) {
                     VStack(spacing: 0) {
@@ -61,7 +72,12 @@ public struct ContentView: View {
                             WorkspaceHeading(title: L("本次结果"), subtitle: "")
                             result.padding(22).writingSurface()
                         } else {
-                        if store.isShowingSetup { SetupView(store: store).id("setup") }
+                        if store.isShowingSetup {
+                            if store.phase == .recording {
+                                recordingControls.padding(16).writingSurface().id("activity")
+                            }
+                            SetupView(store: store).id("setup")
+                        }
                         else {
                             WorkspaceHeading(title: L("语音工作台"), subtitle: "")
                             if let notice = store.deviceNotice {
@@ -71,7 +87,7 @@ public struct ContentView: View {
                             statusHero
                         }
                         retainedRecording
-                        if !store.isShowingSetup {
+                        if !store.isShowingSetup || (store.canStart && !store.transcript.isEmpty && !store.setupTrialCanConfirm) {
                             result.padding(22).writingSurface().id("result")
                         }
                         if !store.isShowingSetup { recentHistory }
@@ -88,6 +104,9 @@ public struct ContentView: View {
                 .onChange(of: store.setupProgress.step) { _, _ in
                     if store.isShowingSetup { scroll.scrollTo("setup", anchor: .top) }
                 }
+                .onChange(of: store.phase) { _, phase in
+                    if phase == .recording && page == .input { scroll.scrollTo("activity", anchor: .top) }
+                }
                 .onChange(of: store.transcript) { _, text in
                     showingOriginal = false
                     if !text.isEmpty { scroll.scrollTo(store.isShowingSetup ? "setup" : "result", anchor: .top) }
@@ -102,13 +121,29 @@ public struct ContentView: View {
                 }
             }
         }
-        .onChange(of: store.sessionHistory.first?.id) { preview = nil }
+        .onChange(of: store.sessionHistory.first?.id) { preview = nil; showingOriginal = false; copyFeedback = nil }
+        .onChange(of: showingOriginal) { copyFeedback = nil }
+        .onChange(of: preview?.id) { copyFeedback = nil; showingOriginal = false }
+        .task(id: copyFeedback) {
+            guard copyFeedback != nil else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            copyFeedback = nil
+        }
         .tint(theme.accent)
         .buttonStyle(VoxInkButtonStyle())
         .background(theme.background)
         .frame(minWidth: 620, minHeight: 520)
         .onChange(of: store.phase) { _, phase in
             if phase == .failed { page = .input }
+        }
+        .alert(L("删除保留录音？"), isPresented: Binding(
+            get: { pendingDeletion != nil },
+            set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { id in
+            Button(L("取消"), role: .cancel) {}
+            Button(L("删除保留录音"), role: .destructive) { store.deleteRetainedAudio(ifMatching: id) }
+        } message: { _ in
+            Text(L("删除后不能再重试这段录音。已识别的文字会保留。"))
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { store.importAudio(url) }
@@ -177,7 +212,15 @@ public struct ContentView: View {
     private var statusHero: some View {
         VStack(alignment: .leading, spacing: 18) {
             if store.setupHandoffVisible { Text(L("好了，以后这样用")).font(.headline) }
-            if store.shortcutAvailable {
+            if store.transcriptionPreparing && store.canStart {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text(store.setupDownloadSummary ?? store.transcriptionStatus).font(.headline)
+                    if let token = store.modelPreparationID {
+                        Button(L("取消准备")) { Task { await store.cancelModelPreparation(token) } }
+                    }
+                }
+            } else if store.shortcutAvailable {
                 dailyInstruction
             } else {
                 Text(store.shortcutStatus).font(.headline)
@@ -246,9 +289,11 @@ public struct ContentView: View {
         Button(store.phase == .recording ? L("停止并识别") : L("开始录音"),
             systemImage: store.phase == .recording ? "stop.fill" : "mic.fill") {
             if store.phase == .recording { store.finishRecording() } else { store.beginRecording() }
-        }.buttonStyle(VoxInkButtonStyle(prominent: true)).disabled(!store.canStart && store.phase != .recording)
-        Button(L("导入音频…"), systemImage: "doc.badge.plus") { importing = true }.disabled(!store.canStart)
-        if store.canCancel { Button(L("取消")) { Task { await store.cancel() } } }
+        }.buttonStyle(VoxInkButtonStyle(prominent: true)).disabled(!store.canStartAudio && store.phase != .recording)
+        Button(L("导入音频…"), systemImage: "doc.badge.plus") { importing = true }.disabled(!store.canStartAudio)
+        if let token = store.cancellableOperationID {
+            Button(L("取消")) { Task { await store.cancelOperation(token) } }
+        }
     }
 
     @ViewBuilder private func recoveryButton(_ recovery: RecoveryAction) -> some View {
@@ -274,10 +319,9 @@ public struct ContentView: View {
                 if store.localRetryAvailable {
                     Button(L("改用本地识别重试")) { store.retryRetainedAudio(useLocal: true) }.disabled(!store.canRetryAudio)
                 }
-                HStack {
-                    Button(L("重试识别")) { store.retryRetainedAudio() }.disabled(!store.canRetryAudio)
-                    Button(L("删除保留录音"), role: .destructive) { store.deleteRetainedAudio() }
-                        .disabled(!store.canStart)
+                ViewThatFits(in: .horizontal) {
+                    HStack { recoveryControls }
+                    VStack(alignment: .leading) { recoveryControls }
                 }
             }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 .writingSurface()
@@ -286,6 +330,12 @@ public struct ContentView: View {
             Label(warning, systemImage: "exclamationmark.triangle")
                 .font(.caption).foregroundStyle(theme.caution)
         }
+    }
+
+    @ViewBuilder private var recoveryControls: some View {
+        Button(L("重试识别")) { store.retryRetainedAudio() }.disabled(!store.canRetryAudio)
+        Button(L("删除保留录音"), role: .destructive) { pendingDeletion = store.retainedAudio?.id }
+            .disabled(!store.canStart)
     }
 
     private var result: some View {
@@ -318,7 +368,10 @@ public struct ContentView: View {
                 if preview == nil && !store.polishMessage.isEmpty {
                     Text(store.polishMessage).font(.caption).foregroundStyle(.secondary)
                 }
-                Text(preview?.text ?? (showingOriginal ? store.rawTranscript : store.transcript))
+                if let copyFeedback, recentCopyID == nil {
+                    Text(copyFeedback).font(.callout).foregroundStyle(.secondary)
+                }
+                Text(verbatim: preview?.displayedText(original: showingOriginal) ?? (showingOriginal ? store.rawTranscript : store.transcript))
                     .font(.transcriptBody(size: 17)).lineSpacing(8).textSelection(.enabled)
                     .foregroundStyle(theme.ink)
                     .frame(maxWidth: .infinity, minHeight: 60, alignment: .topLeading).padding(.vertical, 6)
@@ -344,20 +397,22 @@ public struct ContentView: View {
         if preview != nil {
             Button(L("返回本次结果")) { preview = nil }
         }
-        if preview == nil && !store.rawTranscript.isEmpty && store.rawTranscript != store.transcript && !store.transcript.isEmpty {
-            Picker(L("本次结果"), selection: $showingOriginal) {
+        if preview?.original != nil || (preview == nil && !store.rawTranscript.isEmpty && store.rawTranscript != store.transcript && !store.transcript.isEmpty) {
+            Picker(preview == nil ? L("本次结果") : L("转录历史"), selection: $showingOriginal) {
                 Text(L("整理结果")).tag(false)
                 Text(L("原文")).tag(true)
             }
             .pickerStyle(.segmented).labelsHidden().fixedSize()
-            .accessibilityLabel(L("本次结果"))
+            .accessibilityLabel(preview == nil ? L("本次结果") : L("转录历史"))
         }
         if preview == nil && store.canPasteAgain {
             Button(L("重新粘贴")) { store.pasteAgain(original: showingOriginal) }
                 .help(L("上次写入目标：\(store.repasteTargetName ?? L("原目标应用"))"))
         }
         Button(L("复制"), systemImage: "doc.on.doc") {
-            if let preview { _ = store.copyHistory(preview) } else { store.copyResult(original: showingOriginal) }
+            recentCopyID = nil
+            let success = preview.map { store.copyHistory($0, original: showingOriginal) } ?? store.copyResult(original: showingOriginal)
+            copyFeedback = success ? L("已复制") : L("复制失败，请重试")
         }
             .buttonStyle(VoxInkButtonStyle(prominent: true))
             .disabled((preview == nil && store.transcript.isEmpty) || !store.canStart)
@@ -387,7 +442,13 @@ public struct ContentView: View {
                             .foregroundStyle(theme.ink.opacity(0.8))
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }.buttonStyle(.plain)
-                        Button { _ = store.copyHistory(entry) } label: { Image(systemName: "doc.on.doc") }
+                        if recentCopyID == entry.id, let copyFeedback {
+                            Text(copyFeedback).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button {
+                            recentCopyID = entry.id
+                            copyFeedback = store.copyHistory(entry) ? L("已复制") : L("复制失败，请重试")
+                        } label: { Image(systemName: "doc.on.doc") }
                             .buttonStyle(.plain).foregroundStyle(.secondary)
                             .help(L("复制")).accessibilityLabel(L("复制"))
                             .disabled(!store.canStart)
