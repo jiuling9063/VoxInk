@@ -15,6 +15,9 @@ def verify_audio(encoded, *, data_uri):
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    disable_nagle_algorithm = True
+
     def log_message(self, *args):
         pass  # Never log requests, credentials or audio.
 
@@ -23,6 +26,16 @@ class Handler(BaseHTTPRequestHandler):
         if '/redirect/' in self.path:
             self.send_response(307)
             self.send_header('Location', '/unexpected-redirect-target')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if self.path == '/v1/connection':
+            self.send_response(200)
+            self.send_header('Content-Length', '0')
+            self.send_header('X-Fixture-Port', str(self.client_address[1]))
+            self.send_header('Set-Cookie', 'fixture=1; Path=/')
+            if self.headers.get('Cookie') or self.headers.get('Authorization'):
+                self.send_header('X-Fixture-Has-Credentials', 'yes')
             self.end_headers()
             return
         if self.headers.get('Authorization') != 'Bearer wire-fixture':

@@ -145,6 +145,7 @@ struct CloudModelTests {
         #expect(request.url?.absoluteString == "https://ark.cn-beijing.volces.com/api/v3/responses")
         #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
         let data = try #require(request.httpBody)
+        #expect(data.range(of: Data(#"\/"#.utf8)) == nil)
         let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(body["model"] as? String == "doubao-seed-2-2-turbo-261215")
         #expect(body["store"] as? Bool == false)
@@ -758,6 +759,9 @@ struct CloudModelClientTests {
         #expect(store.transcript == "明天开会")
         #expect(store.phase == .ready)
         #expect(store.polishMessage.contains("限流"))
+        let entry = try #require(store.sessionHistory.first)
+        #expect(entry.polishDuration != nil)
+        #expect(entry.pasteDuration == nil)
         await store.shutdown()
     }
 
@@ -908,6 +912,24 @@ struct CloudModelClientTests {
 }
 
 struct CloudModelWireTests {
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"] != nil))
+    func sequentialRequestsReuseConnectionWithoutSharingCredentials() async throws {
+        let base = try #require(ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"])
+        let url = try #require(URL(string: base + "/connection"))
+        try #require(url.host == "127.0.0.1")
+        let transport = ModelURLSessionTransport()
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.httpMethod = "POST"
+        request.setValue("Bearer wire-fixture", forHTTPHeaderField: "Authorization")
+        let (_, first) = try await transport.send(request)
+        let port = try #require(first.value(forHTTPHeaderField: "X-Fixture-Port"))
+        #expect(first.value(forHTTPHeaderField: "X-Fixture-Has-Credentials") == "yes")
+        request.setValue(nil, forHTTPHeaderField: "Authorization")
+        let (_, second) = try await transport.send(request)
+        #expect(second.value(forHTTPHeaderField: "X-Fixture-Port") == port)
+        #expect(second.value(forHTTPHeaderField: "X-Fixture-Has-Credentials") == nil)
+    }
+
     @MainActor @Test(.enabled(if: ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"] != nil))
     func realURLSessionRunsCustomAudioThroughResponsesPolishing() async throws {
         let base = try #require(ProcessInfo.processInfo.environment["VOXINK_TEST_HTTP_BASE_URL"])
@@ -931,6 +953,13 @@ struct CloudModelWireTests {
             #expect(store.rawTranscript == "明天开会")
             #expect(store.transcript == "明天开会。")
             #expect(store.modelServices.polishingID == polish.id)
+            let entry = try #require(store.sessionHistory.first)
+            #expect(entry.recognitionDuration > .zero)
+            let polishDuration = try #require(entry.polishDuration)
+            #expect(polishDuration > .zero)
+            #expect(entry.pasteDuration == nil)
+            #expect(entry.timingSummary.contains(L("润色")))
+            #expect(!entry.timingSummary.contains(L("写入")))
             speech.baseURL = base + "/redirect"
             let client = CloudModelClient(connection: speech, apiKey: "wire-fixture", transport: ModelURLSessionTransport())
             await #expect(throws: CloudServiceError.http(307)) { try await client.transcribe(url: audio, language: .english) }

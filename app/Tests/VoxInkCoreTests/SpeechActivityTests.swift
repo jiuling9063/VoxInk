@@ -6,7 +6,10 @@ struct SpeechActivityTests {
     @Test func classificationThresholdDoesNotUseAverageLoudnessOrDropBriefSpeech() throws {
         var evidence = SpeechActivityEvidence()
         for _ in 0..<100 { evidence.record(confidence: 0.1) }
+        #expect(!evidence.detected)
         evidence.record(confidence: 0.5)
+        #expect(evidence.detected)
+        #expect(throws: SpeechActivityError.noResults) { try evidence.assessment() }
         evidence.completed = true
         #expect(try evidence.assessment().hasSpeech)
         var noise = SpeechActivityEvidence()
@@ -46,6 +49,7 @@ struct SpeechActivityTests {
         let result = try await SpeechActivityDetector.assess(url: url)
         #expect(!result.hasSpeech)
         #expect(result.windowsAnalyzed > 0)
+        #expect(try await SpeechActivityDetector.hasSpeech(url: url) == result.hasSpeech)
         #expect(try Data(contentsOf: url) == before)
     }
 
@@ -61,6 +65,9 @@ struct SpeechActivityTests {
     @Test func missingAudioDoesNotBecomeANonSpeechDecision() async {
         await #expect(throws: SpeechActivityError.invalidAudio) {
             try await SpeechActivityDetector.assess(url: URL(fileURLWithPath: "/no-such-voxink-file.wav"))
+        }
+        await #expect(throws: SpeechActivityError.invalidAudio) {
+            try await SpeechActivityDetector.hasSpeech(url: URL(fileURLWithPath: "/no-such-voxink-file.wav"))
         }
     }
 }

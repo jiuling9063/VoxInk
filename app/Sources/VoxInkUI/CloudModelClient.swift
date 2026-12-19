@@ -16,25 +16,59 @@ private final class NoModelRedirects: NSObject, URLSessionTaskDelegate, Sendable
 
 public struct ModelURLSessionTransport: ModelHTTPTransport {
     static let responseLimit = 2_000_000
+    private let sessions = Sessions()
+
+    // Keep one connection pool per transport. Switching deadlines must not cancel an in-flight request.
+    private actor Sessions {
+        private var current: ModelSession?
+
+        func session(timeout: TimeInterval) -> ModelSession {
+            if let current, current.timeout == timeout { return current }
+            let next = ModelSession(timeout: timeout)
+            current = next
+            return next
+        }
+    }
+
     public init() {}
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.urlCache = nil
-        configuration.httpCookieStorage = nil
-        configuration.urlCredentialStorage = nil
-        configuration.timeoutIntervalForResource = request.timeoutInterval
-        let session = URLSession(configuration: configuration, delegate: NoModelRedirects(), delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request)
-        guard let response = response as? HTTPURLResponse else { throw CloudServiceError.invalidResponse }
-        guard response.expectedContentLength <= Self.responseLimit else { throw CloudServiceError.invalidResponse }
+        let active = await sessions.session(timeout: request.timeoutInterval)
+        defer { withExtendedLifetime(active) {} }
+        try Task.checkCancellation()
+        let (bytes, response) = try await active.session.bytes(for: request)
+        guard let response = response as? HTTPURLResponse,
+              response.expectedContentLength <= Self.responseLimit else {
+            bytes.task.cancel()
+            throw CloudServiceError.invalidResponse
+        }
         var data = Data()
         for try await byte in bytes {
-            guard data.count < Self.responseLimit else { throw CloudServiceError.invalidResponse }
+            guard data.count < Self.responseLimit else {
+                bytes.task.cancel()
+                throw CloudServiceError.invalidResponse
+            }
             data.append(byte)
         }
         return (data, response)
     }
+}
+
+private final class ModelSession: Sendable {
+    let timeout: TimeInterval
+    let session: URLSession
+
+    init(timeout: TimeInterval) {
+        self.timeout = timeout
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.timeoutIntervalForResource = timeout
+        session = URLSession(configuration: configuration, delegate: NoModelRedirects(), delegateQueue: nil)
+    }
+
+    deinit { session.invalidateAndCancel() }
 }
 
 struct CloudModelClient: Sendable {
@@ -166,7 +200,8 @@ struct CloudModelClient: Sendable {
             if language != .automatic { body["asr_options"] = ["language": language.rawValue] }
         case .multipart: throw CloudServiceError.invalidConfiguration
         }
-        let data = try await send(request(contentType: "application/json", body: JSONSerialization.data(withJSONObject: body)))
+        let payload = try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
+        let data = try await send(request(contentType: "application/json", body: payload))
         let response = try connection.audioProtocol == .responses ? decodeResponses(data) : decodeChat(data)
         // Incomplete transcription cannot be safely auto-pasted or used as the original for polishing.
         guard !response.truncated else { throw CloudServiceError.invalidResponse }
@@ -259,7 +294,7 @@ struct CloudModelClient: Sendable {
 
 struct CloudTranscriptionService: TranscriptionService {
     let client: CloudModelClient
-    var speechDetector: @Sendable (URL) async throws -> Bool = { try await SpeechActivityDetector.assess(url: $0).hasSpeech }
+    var speechDetector: @Sendable (URL) async throws -> Bool = SpeechActivityDetector.hasSpeech(url:)
     func prepare() async throws { try client.connection.validate() }
     func transcribe(url: URL) async throws -> String { try await transcribe(url: url, language: .automatic) }
     func transcribe(url: URL, language: SpeechLanguage) async throws -> String {

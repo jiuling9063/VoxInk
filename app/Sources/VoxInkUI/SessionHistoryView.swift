@@ -6,12 +6,34 @@ struct SessionTranscript: Identifiable {
     let text: String
     let original: String?
     let date: Date
+    let recognitionDuration: Duration
+    let polishDuration: Duration?
+    var pasteDuration: Duration?
     var audioID: UUID?
 
-    init(text: String, original: String, date: Date) {
+    init(text: String, original: String, date: Date, recognitionDuration: Duration, polishDuration: Duration?) {
         self.text = text
         self.original = original == text ? nil : original
         self.date = date
+        self.recognitionDuration = recognitionDuration
+        self.polishDuration = polishDuration
+    }
+
+    var timingSummary: String {
+        let locale = Locale(identifier: Localization.language.rawValue)
+        func format(_ duration: Duration) -> String {
+            if duration < .seconds(1) {
+                let milliseconds: Duration.UnitsFormatStyle = .units(allowed: [.milliseconds], width: .narrow).locale(locale)
+                if duration < .milliseconds(1) { return "<" + Duration.milliseconds(1).formatted(milliseconds) }
+                return duration.formatted(milliseconds)
+            }
+            return duration.formatted(.units(allowed: [.seconds], width: .narrow,
+                                             fractionalPart: .show(length: 2)).locale(locale))
+        }
+        var parts = [L("识别") + " " + format(recognitionDuration)]
+        if let polishDuration { parts.append(L("润色") + " " + format(polishDuration)) }
+        if let pasteDuration { parts.append(L("写入") + " " + format(pasteDuration)) }
+        return parts.joined(separator: " · ")
     }
 
     func displayedText(original: Bool) -> String { original ? self.original ?? text : text }
@@ -150,7 +172,7 @@ private struct HistoryEntryView: View {
             Text(entry.date.formatted(date: .omitted, time: .shortened))
                 .font(.system(size: 14, weight: .medium, design: .monospaced)).foregroundStyle(VoxInkTheme(scheme: scheme).accent)
             Text(entry.date.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
-        }.fixedSize()
+        }.fixedSize().help(entry.timingSummary)
     }
 
     @ViewBuilder private var versions: some View {

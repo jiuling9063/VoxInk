@@ -620,7 +620,7 @@ import VoxInkCore
         preferences: UserDefaults? = .standard,
         modelCredentials: any ModelCredentialStorage = KeychainModelCredentials(),
         modelTransport: any ModelHTTPTransport = ModelURLSessionTransport(),
-        cloudSpeechDetector: @escaping @Sendable (URL) async throws -> Bool = { try await SpeechActivityDetector.assess(url: $0).hasSpeech },
+        cloudSpeechDetector: @escaping @Sendable (URL) async throws -> Bool = SpeechActivityDetector.hasSpeech(url:),
         microphoneStatus: @escaping @MainActor () -> MicrophoneAuthorization = MicrophoneAuthorization.current,
         audioPreparer: @escaping @Sendable (URL) async throws -> URL = { url in
             try await Task.detached { try AudioFilePreparation.prepare(url: url) }.value
@@ -1194,6 +1194,7 @@ import VoxInkCore
     }
 
     private func closeRecording(interrupted: Bool) {
+        let started = ContinuousClock.now
         let token = generation
         phase = interrupted ? .loading : .transcribing
         if !interrupted { status = L("正在识别…") }
@@ -1217,7 +1218,7 @@ import VoxInkCore
                 fail(L("录音设备已断开"), recovery: .deviceDisconnected)
             } else {
                 if recorder.lastRecordingReachedLimit { recordingLimitReached = true }
-                await transcribePrepared(url)
+                await transcribePrepared(url, started: started)
             }
         }
         operation = task
@@ -1246,7 +1247,7 @@ import VoxInkCore
         audioOperation = task
     }
 
-    func transcribePrepared(_ url: URL) async {
+    func transcribePrepared(_ url: URL, started: ContinuousClock.Instant = .now) async {
         let token = generation
         defer { audioCleaner(url) }
         phase = .transcribing
@@ -1262,7 +1263,7 @@ import VoxInkCore
         guard generation == token, !Task.isCancelled else { return }
         let target = activeTarget
         let previousID = retainedAudio?.id
-        let retention = await recognize(url, token: token)
+        let retention = await recognize(url, token: token, started: started)
         if case .discard = retention { return }
         guard generation == token, audioRecovery != nil else { return }
         let finalPhase = phase
@@ -1336,7 +1337,8 @@ import VoxInkCore
     }
 
     // Keep unrecognized audio separate from the previous transcript.
-    private func recognize(_ url: URL, token: UUID, useLocal: Bool = false) async -> RecognitionRetention {
+    private func recognize(_ url: URL, token: UUID, useLocal: Bool = false,
+                           started: ContinuousClock.Instant = .now) async -> RecognitionRetention {
         let language = speechLanguage
         let output = chineseOutput
         let shouldPolish = polishingEnabled
@@ -1378,7 +1380,11 @@ import VoxInkCore
             let warnings = [converted.warning, dictionaryUnavailable ? L("词典暂不可用，本次使用基础文字规则") : nil].compactMap { $0 }
             conversionWarning = warnings.isEmpty ? nil : warnings.joined(separator: "；")
             transcript = text
+            let recognitionDuration = started.duration(to: .now)
+            var polishDuration: Duration?
             if shouldPolish, cloudPolishing || (selectedPolishModel != nil && polishDevice.pressure < 2) {
+                let polishStarted = ContinuousClock.now
+                defer { polishDuration = polishStarted.duration(to: .now) }
                 isPolishing = true
                 status = L("正在润色")
                 do {
@@ -1422,7 +1428,8 @@ import VoxInkCore
             } else if shouldPolish {
                 polishMessage = L("当前没有适合且可用的润色模型，本次使用未润色文字。")
             }
-            let entry = SessionTranscript(text: text, original: raw, date: Date())
+            let entry = SessionTranscript(text: text, original: raw, date: Date(),
+                                          recognitionDuration: recognitionDuration, polishDuration: polishDuration)
             sessionCharacterCount += text.count
             sessionHistory.insert(entry, at: 0)
             if recordingLimitReached, let target = activeTarget {
@@ -1431,7 +1438,11 @@ import VoxInkCore
                 phase = .ready; status = L("已到 60 秒，结果未写入。确认后可复制或重新粘贴。")
             } else if let target = activeTarget {
                 lastTarget = target
+                let pasteStarted = ContinuousClock.now
                 await deliver(text, to: target, token: token)
+                if pasteOutcome?.wasIssued == true, sessionHistory.first?.id == entry.id {
+                    sessionHistory[0].pasteDuration = pasteStarted.duration(to: .now)
+                }
                 switch pasteOutcome {
                 case .sent, .sentWithCleanupFailure, .cancelledAfterSend: return .discard
                 default: return .transcript(entry.id)

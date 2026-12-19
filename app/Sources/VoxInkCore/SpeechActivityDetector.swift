@@ -17,6 +17,7 @@ struct SpeechActivityEvidence {
     private(set) var windowsAnalyzed = 0
     private(set) var failed = false
     var completed = false
+    var detected: Bool { maximumConfidence >= 0.5 }
 
     mutating func record(confidence: Double) {
         guard confidence.isFinite, (0...1).contains(confidence) else { failed = true; return }
@@ -27,7 +28,7 @@ struct SpeechActivityEvidence {
     func assessment() throws -> SpeechActivityAssessment {
         guard !failed else { throw SpeechActivityError.analysisFailed }
         guard completed, windowsAnalyzed > 0 else { throw SpeechActivityError.noResults }
-        return SpeechActivityAssessment(hasSpeech: maximumConfidence >= 0.5,
+        return SpeechActivityAssessment(hasSpeech: detected,
                                         maximumConfidence: maximumConfidence, windowsAnalyzed: windowsAnalyzed)
     }
 }
@@ -35,6 +36,7 @@ struct SpeechActivityEvidence {
 private final class ActivityObserver: NSObject, SNResultsObserving, @unchecked Sendable {
     private let lock = NSLock()
     private var evidence = SpeechActivityEvidence()
+    var detected: Bool { lock.withLock { evidence.detected } }
     func request(_ request: SNRequest, didProduce result: SNResult) {
         guard let result = result as? SNClassificationResult else {
             lock.withLock { evidence.fail() }; return
@@ -49,9 +51,19 @@ private final class ActivityObserver: NSObject, SNResultsObserving, @unchecked S
 }
 
 public enum SpeechActivityDetector {
+    public static func hasSpeech(url: URL) async throws -> Bool {
+        try await assess(url: url, stopAfterDetection: true).hasSpeech
+    }
+
     public static func assess(url: URL) async throws -> SpeechActivityAssessment {
+        try await assess(url: url, stopAfterDetection: false)
+    }
+
+    private static func assess(url: URL, stopAfterDetection: Bool) async throws -> SpeechActivityAssessment {
         try Task.checkCancellation()
-        let task = Task.detached(priority: .userInitiated) { try analyze(url: url) }
+        let task = Task.detached(priority: .userInitiated) {
+            try analyze(url: url, stopAfterDetection: stopAfterDetection)
+        }
         return try await withTaskCancellationHandler {
             let result = try await task.value
             try Task.checkCancellation()
@@ -59,7 +71,7 @@ public enum SpeechActivityDetector {
         } onCancel: { task.cancel() }
     }
 
-    private static func analyze(url: URL) throws -> SpeechActivityAssessment {
+    private static func analyze(url: URL, stopAfterDetection: Bool) throws -> SpeechActivityAssessment {
         try Task.checkCancellation()
         guard url.isFileURL else { throw SpeechActivityError.invalidAudio }
         let file: AVAudioFile
@@ -93,16 +105,20 @@ public enum SpeechActivityDetector {
                   UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength)).allSatisfy(\.isFinite) else {
                 throw SpeechActivityError.invalidAudio
             }
+            // Later windows cannot reverse a positive decision. Still validate every sample before upload.
+            if stopAfterDetection && observer.detected { continue }
             analyzer.analyze(buffer, atAudioFramePosition: position)
             position += AVAudioFramePosition(buffer.frameLength)
         }
         try Task.checkCancellation()
         // Complete the final classifier window only; the file passed to ASR is never changed.
-        guard let padding = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000),
-              let samples = padding.floatChannelData?[0] else { throw SpeechActivityError.analysisFailed }
-        padding.frameLength = 8000
-        samples.initialize(repeating: 0, count: 8000)
-        analyzer.analyze(padding, atAudioFramePosition: position)
+        if !stopAfterDetection || !observer.detected {
+            guard let padding = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8000),
+                  let samples = padding.floatChannelData?[0] else { throw SpeechActivityError.analysisFailed }
+            padding.frameLength = 8000
+            samples.initialize(repeating: 0, count: 8000)
+            analyzer.analyze(padding, atAudioFramePosition: position)
+        }
         analyzer.completeAnalysis()
         try Task.checkCancellation()
         return try observer.assessment()

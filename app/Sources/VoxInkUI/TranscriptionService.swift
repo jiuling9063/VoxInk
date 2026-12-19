@@ -22,7 +22,7 @@ public actor QwenTranscriptionService: TranscriptionService {
     private let installer: ModelInstaller
     private let speechDetector: @Sendable (URL) async throws -> Bool
     public init(resources: URL? = Bundle.main.resourceURL, installer: ModelInstaller = ModelInstaller(),
-                speechDetector: @escaping @Sendable (URL) async throws -> Bool = { try await SpeechActivityDetector.assess(url: $0).hasSpeech }) {
+                speechDetector: @escaping @Sendable (URL) async throws -> Bool = SpeechActivityDetector.hasSpeech(url:)) {
         self.resources = resources; self.installer = installer; self.speechDetector = speechDetector
     }
 

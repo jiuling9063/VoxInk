@@ -95,6 +95,16 @@ private actor HoldTranscriber: TranscriptionService {
         try await waitUntil { store.canStart }
     }
 
+    @Test func timingSummaryShowsOnlyAttemptedStagesAndHandlesSubmillisecondWrites() {
+        var entry = SessionTranscript(text: "测试", original: "测试", date: .now,
+                                      recognitionDuration: .milliseconds(1250), polishDuration: nil)
+        #expect(entry.timingSummary.contains(L("识别")))
+        #expect(!entry.timingSummary.contains(L("润色")))
+        #expect(!entry.timingSummary.contains(L("写入")))
+        entry.pasteDuration = .microseconds(200)
+        #expect(entry.timingSummary.contains(L("写入") + " <1"))
+    }
+
     @Test func fiftyConsecutiveSessionsHaveUniqueSinglePastes() async throws {
         let recorder = HoldRecorder(); let paste = HoldPaste(); let store = make(recorder, paste)
         for index in 0..<50 {
@@ -116,6 +126,10 @@ private actor HoldTranscriber: TranscriptionService {
         #expect(recorder.stops == 50)
         #expect(Set(paste.sessions).count == 50)
         #expect(paste.texts.allSatisfy { $0 == "软件平台，English 123。" })
+        #expect(store.sessionHistory.count == 50)
+        #expect(store.sessionHistory.allSatisfy {
+            $0.recognitionDuration > .zero && $0.polishDuration == nil && $0.pasteDuration != nil
+        })
     }
 
     @Test func durationLimitFinishesOnceEvenBeforeKeyRelease() async throws {
@@ -191,6 +205,8 @@ private actor HoldTranscriber: TranscriptionService {
         recorder.pendingStop?.resume()
         try await waitUntil { store.canStart }
         #expect(store.recordingLimitReached && paste.texts.isEmpty)
+        let held = try #require(store.sessionHistory.first)
+        #expect(held.pasteDuration == nil)
         #expect(store.canPasteAgain)
     }
 
